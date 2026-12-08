@@ -1,0 +1,91 @@
+#pragma once
+
+#include "IqRecording.h"
+#include "ReaTimeFFT.h"
+#include "RxLifecycle.h"
+#include "RxStream.h"
+
+#include <uhd/usrp/multi_usrp.hpp>
+#include <memory>
+
+class USRPDevice
+{
+public:
+    struct ReceiverInfo
+    {
+        rx::Settings settings;
+        size_t channels = 0;
+        std::vector<std::string> antennas;
+        std::string model, serial, subdevice;
+        double master_clock_hz = 0;
+    };
+
+    explicit USRPDevice(const std::string& device_args = {});
+    ~USRPDevice();
+
+    bool StartStream();
+    void StopStream();
+    void DisableSpectrum() { lifecycle_.requestStop(); }
+    rx::SpectrumState GetSpectrumState() const { return lifecycle_.spectrum(); }
+    rx::State GetRxState() const { return lifecycle_.state(); }
+    std::string GetRxError() const { return lifecycle_.error(); }
+    rx::Statistics GetRxStatistics() const;
+    bool TakeSpectrumFrame(std::vector<float>& output, rx::Settings& settings);
+
+    ReceiverInfo GetReceiverInfo() const;
+    std::vector<double> GetAvailableSamplingRates() const; // MS/s
+    bool SetRxChannel(size_t channel);
+    bool SetRxAntenna(const std::string& antenna);
+    double SetFrequency(double mhz);
+    double SetSamplingRate(double mega_samples_per_second);
+    double SetRXGain(double db);
+    void SetFFTSize(size_t points);
+    size_t GetFFTSize() const { return requested_fft_size_.load(); }
+
+    bool IsRecording() const { return recording_.active(); }
+    IqRecording::Status GetRecordingStatus() const { return recording_.status(); }
+    bool StartRecording(double seconds);
+
+private:
+    bool CanAdjustRx() const;
+    void AllowManualControls(bool allowed);
+    void OpenDevice();
+    ReceiverInfo ReadReceiverInfo(size_t channel);
+    void ApplySettings(const rx::Settings& settings);
+    void PublishInfo(ReceiverInfo info);
+    void CreateStream();
+    void CloseStream();
+    void ReopenDevice();
+    void RepairTransport(rx::Repair repair);
+    void StartContinuous();
+    void PrepareFFT();
+    void QuiesceRx();
+    rx::Read ReceiveContinuous(std::span<std::complex<int16_t>> samples, std::stop_token stop);
+    void GetUSRPData(std::stop_token stop, rx::Statistics& stats);
+
+    uhd::usrp::multi_usrp::sptr usrp_device_;
+    uhd::device_addr_t device_address_;
+    uhd::rx_streamer::sptr rx_stream_;
+    rx::StreamCommands commands_;
+    uint64_t streamer_generation_ = 0;
+    std::optional<uhd::time_spec_t> continuous_start_;
+    std::mutex rx_control_mutex_;
+    bool manual_controls_ = false;
+    bool cleanup_failed_ = false;
+    bool reopen_required_ = false;
+
+    mutable std::mutex info_mutex_;
+    ReceiverInfo info_;
+    mutable std::mutex stats_mutex_;
+    rx::Statistics latest_stats_;
+
+    std::vector<std::complex<int16_t>> buffer_;
+    std::unique_ptr<RealTimeFFT> fft_processor_;
+    std::atomic<size_t> requested_fft_size_;
+    std::mutex spectrum_mutex_;
+    std::vector<float> spectrum_frame_;
+    rx::Settings spectrum_frame_settings_;
+    bool spectrum_ready_ = false;
+    IqRecording recording_;
+    rx::Lifecycle lifecycle_;
+};

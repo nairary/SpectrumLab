@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{41C3048C-5E50-4CA5-A3A7-6EF7FD0BEB2E}</ProjectGuid>
+    <RootNamespace>SpectrumLab</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Release'">
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props"
+            Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup>
+    <TargetName>SpectrumLab</TargetName>
+    <OutDir>$(ProjectDir)build\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)build\obj\$(Platform)\$(Configuration)\</IntDir>
+    <SpectrumLabDeps Condition="'$(SpectrumLabDeps)'==''">$(ProjectDir)deps</SpectrumLabDeps>
+    <UhdRoot Condition="'$(UhdRoot)'=='' and '$(UHD_ROOT)'!=''">$(UHD_ROOT)</UhdRoot>
+    <UhdRoot Condition="'$(UhdRoot)'==''">$(ProgramFiles)\UHD</UhdRoot>
+    <SpectrumLabOpenCvLib Condition="'$(SpectrumLabOpenCvLib)'==''">opencv_world500.lib</SpectrumLabOpenCvLib>
+    <SpectrumLabGslLibs Condition="'$(SpectrumLabGslLibs)'==''">gsl.lib</SpectrumLabGslLibs>
+    <LocalDebuggerWorkingDirectory>$(OutDir)</LocalDebuggerWorkingDirectory>
+    <LocalDebuggerEnvironment>PATH=$(SpectrumLabDeps)\bin;$(UhdRoot)\bin;$(PATH)</LocalDebuggerEnvironment>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ConformanceMode>true</ConformanceMode>
+      <WarningLevel>Level3</WarningLevel>
+      <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
+      <PreprocessorDefinitions>NOMINMAX;WIN32_LEAN_AND_MEAN;_ITERATOR_DEBUG_LEVEL=0;_SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalIncludeDirectories>$(ProjectDir)Source\ext;$(UhdRoot)\include;$(SpectrumLabDeps)\include;$(BOOST_ROOT);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalLibraryDirectories>$(UhdRoot)\lib;$(SpectrumLabDeps)\lib;$(BOOST_LIBRARY_DIR);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>glfw3.lib;opengl32.lib;uhd.lib;libfftw3f-3.lib;$(SpectrumLabOpenCvLib);$(SpectrumLabGslLibs);%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <Optimization>Disabled</Optimization>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <Optimization>MaxSpeed</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="Source\Application.cpp" />
+    <ClCompile Include="Source\Core.cpp" />
+    <ClCompile Include="Source\EspSdrReceiver.cpp" />
+    <ClCompile Include="Source\IqRecording.cpp" />
+    <ClCompile Include="Source\PlotFunctions.cpp" />
+    <ClCompile Include="Source\ReaTimeFFT.cpp" />
+    <ClCompile Include="Source\RealTimeViewer.cpp" />
+    <ClCompile Include="Source\SignalMeasurement.cpp" />
+    <ClCompile Include="Source\USRPDevice.cpp" />
+    <ClCompile Include="Source\ext\imgui\imgui.cpp" />
+    <ClCompile Include="Source\ext\imgui\imgui_draw.cpp" />
+    <ClCompile Include="Source\ext\imgui\imgui_impl_glfw.cpp" />
+    <ClCompile Include="Source\ext\imgui\imgui_impl_opengl3.cpp" />
+    <ClCompile Include="Source\ext\imgui\imgui_tables.cpp" />
+    <ClCompile Include="Source\ext\imgui\imgui_widgets.cpp" />
+    <ClCompile Include="Source\ext\imgui\implot.cpp" />
+    <ClCompile Include="Source\ext\imgui\implot_items.cpp" />
+    <ClCompile Include="Source\main.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Source\Application.h" />
+    <ClInclude Include="Source\Core.h" />
+    <ClInclude Include="Source\EspSdrReceiver.h" />
+    <ClInclude Include="Source\IqAccumulator.h" />
+    <ClInclude Include="Source\IqQueue.h" />
+    <ClInclude Include="Source\IqRecording.h" />
+    <ClInclude Include="Source\PlotFunctions.h" />
+    <ClInclude Include="Source\ReaTimeFFT.h" />
+    <ClInclude Include="Source\RealTimeViewer.h" />
+    <ClInclude Include="Source\RxDiagnostics.h" />
+    <ClInclude Include="Source\RxLifecycle.h" />
+    <ClInclude Include="Source\RxStream.h" />
+    <ClInclude Include="Source\RxTransport.h" />
+    <ClInclude Include="Source\SignalMeasurement.h" />
+    <ClInclude Include="Source\Spectrogram.h" />
+    <ClInclude Include="Source\SpectrumDisplay.h" />
+    <ClInclude Include="Source\USRPDevice.h" />
+    <ClInclude Include="Source\ext\imgui\imconfig.h" />
+    <ClInclude Include="Source\ext\imgui\imgui.h" />
+    <ClInclude Include="Source\ext\imgui\imgui_impl_glfw.h" />
+    <ClInclude Include="Source\ext\imgui\imgui_impl_opengl3.h" />
+    <ClInclude Include="Source\ext\imgui\imgui_impl_opengl3_loader.h" />
+    <ClInclude Include="Source\ext\imgui\imgui_internal.h" />
+    <ClInclude Include="Source\ext\imgui\implot.h" />
+    <ClInclude Include="Source\ext\imgui\implot_internal.h" />
+    <ClInclude Include="Source\ext\imgui\imstb_rectpack.h" />
+    <ClInclude Include="Source\ext\imgui\imstb_textedit.h" />
+    <ClInclude Include="Source\ext\imgui\imstb_truetype.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="StageLocalRuntime" AfterTargets="Build">
+    <ItemGroup>
+      <LocalRuntimeDll Include="$(SpectrumLabDeps)\bin\*.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(LocalRuntimeDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
+          Condition="'@(LocalRuntimeDll)' != ''" />
+  </Target>
+</Project>

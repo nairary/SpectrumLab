@@ -1,0 +1,150 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source" />
+    <Filter Include="Headers" />
+    <Filter Include="ImGui and ImPlot" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="Source\Application.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\Core.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\EspSdrReceiver.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\IqRecording.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\PlotFunctions.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\ReaTimeFFT.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\RealTimeViewer.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\SignalMeasurement.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\USRPDevice.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\ext\imgui\imgui.cpp">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\ext\imgui\imgui_draw.cpp">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\ext\imgui\imgui_impl_glfw.cpp">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\ext\imgui\imgui_impl_opengl3.cpp">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\ext\imgui\imgui_tables.cpp">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\ext\imgui\imgui_widgets.cpp">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\ext\imgui\implot.cpp">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\ext\imgui\implot_items.cpp">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClCompile>
+    <ClCompile Include="Source\main.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Source\Application.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\Core.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\EspSdrReceiver.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\IqAccumulator.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\IqQueue.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\IqRecording.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\PlotFunctions.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ReaTimeFFT.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\RealTimeViewer.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\RxDiagnostics.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\RxLifecycle.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\RxStream.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\RxTransport.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\SignalMeasurement.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\Spectrogram.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\SpectrumDisplay.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\USRPDevice.h">
+      <Filter>Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\imconfig.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\imgui.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\imgui_impl_glfw.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\imgui_impl_opengl3.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\imgui_impl_opengl3_loader.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\imgui_internal.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\implot.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\implot_internal.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\imstb_rectpack.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\imstb_textedit.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\ext\imgui\imstb_truetype.h">
+      <Filter>ImGui and ImPlot</Filter>
+    </ClInclude>
+  </ItemGroup>
+</Project>

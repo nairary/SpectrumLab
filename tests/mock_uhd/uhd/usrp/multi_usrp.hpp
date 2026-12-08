@@ -1,0 +1,96 @@
+#pragma once
+
+// The subset of UHD used by USRPDevice. Only rx_device_tests includes this path.
+#include <cmath>
+#include <complex>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace uhd {
+class time_spec_t
+{
+public:
+    time_spec_t(double seconds = 0) : seconds_(seconds) {}
+    double get_real_secs() const { return seconds_; }
+    int64_t to_ticks(double rate) const { return std::llround(seconds_ * rate); }
+    static time_spec_t from_ticks(int64_t tick, double rate) { return tick / rate; }
+    time_spec_t operator+(time_spec_t other) const { return seconds_ + other.seconds_; }
+private:
+    double seconds_;
+};
+
+struct stream_cmd_t
+{
+    enum stream_mode_t { STREAM_MODE_START_CONTINUOUS, STREAM_MODE_STOP_CONTINUOUS };
+    explicit stream_cmd_t(stream_mode_t mode) : stream_mode(mode) {}
+    stream_mode_t stream_mode;
+    bool stream_now = true;
+    time_spec_t time_spec;
+};
+
+struct rx_metadata_t
+{
+    enum code { ERROR_CODE_NONE, ERROR_CODE_TIMEOUT, ERROR_CODE_OVERFLOW, ERROR_CODE_BROKEN_CHAIN };
+    code error_code = ERROR_CODE_NONE;
+    bool out_of_sequence = false, end_of_burst = false, has_time_spec = false;
+    time_spec_t time_spec;
+    std::string strerror() const;
+};
+
+struct device_addr_t : std::map<std::string, std::string>
+{
+    explicit device_addr_t(const std::string& args = "") { (*this)["args"] = args; }
+    bool has_key(const std::string& key) const { return contains(key); }
+    std::string get(const std::string& key, const std::string& fallback) const
+    {
+        const auto it = find(key);
+        return it == end() ? fallback : it->second;
+    }
+};
+struct stream_args_t { stream_args_t(const char*, const char*) {} std::vector<size_t> channels; };
+
+class rx_streamer
+{
+public:
+    using sptr = std::shared_ptr<rx_streamer>;
+    explicit rx_streamer(size_t channel);
+    ~rx_streamer();
+    void issue_stream_cmd(const stream_cmd_t& cmd);
+    size_t recv(std::complex<int16_t>* dst, size_t size, rx_metadata_t& md, double timeout);
+private:
+    const std::thread::id owner_ = std::this_thread::get_id();
+    stream_cmd_t cmd_{stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS};
+    int sequence_ = 0, residual_ = 0;
+    size_t channel_;
+    size_t offset_ = 0;
+    bool starved_ = false;
+};
+
+namespace usrp {
+class multi_usrp
+{
+public:
+    using sptr = std::shared_ptr<multi_usrp>;
+    static sptr make(const device_addr_t& address);
+    ~multi_usrp();
+    device_addr_t get_usrp_rx_info(size_t channel = 0) const;
+    void set_rx_freq(double hz, size_t channel);
+    void set_rx_rate(double hz, size_t channel);
+    void set_rx_gain(double db, size_t channel);
+    double get_rx_freq(size_t channel) const;
+    double get_rx_rate(size_t channel) const;
+    double get_rx_gain(size_t channel) const;
+    size_t get_rx_num_channels() const { return 2; }
+    std::string get_rx_antenna(size_t channel) const;
+    std::vector<std::string> get_rx_antennas(size_t) const { return {"RX2", "TX/RX"}; }
+    void set_rx_antenna(const std::string& antenna, size_t channel);
+    double get_master_clock_rate() const { return 200e6; }
+    time_spec_t get_time_now() const;
+    rx_streamer::sptr get_rx_stream(const stream_args_t&);
+};
+}
+}

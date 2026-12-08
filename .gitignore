@@ -1,0 +1,6 @@
+/build*/
+/deps/
+/recordings/
+/.vs/
+*.vcxproj.user
+/SpectrumLab.imgui.ini
