@@ -1,4 +1,3 @@
-#include "IqQueue.h"
 #include "IqRecording.h"
 #include "ReaTimeFFT.h"
 #include "RxLifecycle.h"
@@ -111,15 +110,11 @@ void testSpectrum()
     CHECK(view.settings() == rf);
     CHECK(std::ranges::all_of(view.data().subspan(512), [](auto level) { return level == Spectrogram::display_floor; }));
 
-    IqQueue queue(1);
-    CHECK(queue.push(std::span(tone).first(16), 0));
-    CHECK(!queue.push(std::span(tone).first(16), 16));
-    IqBlock block;
-    CHECK(queue.pop(block) && !block.discontinuity);
-    CHECK(queue.push(std::span(tone).first(16), 32));
-    CHECK(queue.pop(block) && block.discontinuity && block.first == 32);
-    queue.close();
-    CHECK(!queue.pop(block));
+    view.clear();
+    CHECK(view.data().empty() && view.width() == 0);
+    view.update(bins, rf, time + 306ms);
+    CHECK(view.data().size() == 512 * Spectrogram::rows);
+    CHECK(std::ranges::all_of(view.data().subspan(512), [](auto level) { return level == Spectrogram::display_floor; }));
 
     rx::Continuity timing;
     rx::Integrity counts;

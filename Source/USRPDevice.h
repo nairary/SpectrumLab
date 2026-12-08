@@ -11,6 +11,11 @@
 class USRPDevice
 {
 public:
+    struct ControlRange
+    {
+        double min, max;
+    };
+
     struct ReceiverInfo
     {
         rx::Settings settings;
@@ -18,6 +23,8 @@ public:
         std::vector<std::string> antennas;
         std::string model, serial, subdevice;
         double master_clock_hz = 0;
+        ControlRange frequency_mhz{10, 6000};
+        ControlRange gain_db{0, 31.5};
     };
 
     explicit USRPDevice(const std::string& device_args = {});

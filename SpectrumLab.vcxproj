@@ -39,8 +39,6 @@
     <SpectrumLabDeps Condition="'$(SpectrumLabDeps)'==''">$(ProjectDir)deps</SpectrumLabDeps>
     <UhdRoot Condition="'$(UhdRoot)'=='' and '$(UHD_ROOT)'!=''">$(UHD_ROOT)</UhdRoot>
     <UhdRoot Condition="'$(UhdRoot)'==''">$(ProgramFiles)\UHD</UhdRoot>
-    <SpectrumLabOpenCvLib Condition="'$(SpectrumLabOpenCvLib)'==''">opencv_world500.lib</SpectrumLabOpenCvLib>
-    <SpectrumLabGslLibs Condition="'$(SpectrumLabGslLibs)'==''">gsl.lib</SpectrumLabGslLibs>
     <LocalDebuggerWorkingDirectory>$(OutDir)</LocalDebuggerWorkingDirectory>
     <LocalDebuggerEnvironment>PATH=$(SpectrumLabDeps)\bin;$(UhdRoot)\bin;$(PATH)</LocalDebuggerEnvironment>
   </PropertyGroup>
@@ -58,7 +56,7 @@
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(UhdRoot)\lib;$(SpectrumLabDeps)\lib;$(BOOST_LIBRARY_DIR);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>glfw3.lib;opengl32.lib;uhd.lib;libfftw3f-3.lib;$(SpectrumLabOpenCvLib);$(SpectrumLabGslLibs);%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>glfw3.lib;opengl32.lib;uhd.lib;libfftw3f-3.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -76,12 +74,9 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="Source\Application.cpp" />
-    <ClCompile Include="Source\Core.cpp" />
-    <ClCompile Include="Source\EspSdrReceiver.cpp" />
     <ClCompile Include="Source\IqRecording.cpp" />
     <ClCompile Include="Source\PlotFunctions.cpp" />
     <ClCompile Include="Source\ReaTimeFFT.cpp" />
-    <ClCompile Include="Source\RealTimeViewer.cpp" />
     <ClCompile Include="Source\SignalMeasurement.cpp" />
     <ClCompile Include="Source\USRPDevice.cpp" />
     <ClCompile Include="Source\ext\imgui\imgui.cpp" />
@@ -96,14 +91,10 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Source\Application.h" />
-    <ClInclude Include="Source\Core.h" />
-    <ClInclude Include="Source\EspSdrReceiver.h" />
     <ClInclude Include="Source\IqAccumulator.h" />
-    <ClInclude Include="Source\IqQueue.h" />
     <ClInclude Include="Source\IqRecording.h" />
     <ClInclude Include="Source\PlotFunctions.h" />
     <ClInclude Include="Source\ReaTimeFFT.h" />
-    <ClInclude Include="Source\RealTimeViewer.h" />
     <ClInclude Include="Source\RxDiagnostics.h" />
     <ClInclude Include="Source\RxLifecycle.h" />
     <ClInclude Include="Source\RxStream.h" />

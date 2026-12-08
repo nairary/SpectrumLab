@@ -11,6 +11,29 @@ namespace {
 
 using namespace std::chrono_literals;
 
+USRPDevice::ControlRange controlRange(auto query, double scale, USRPDevice::ControlRange fallback,
+                                    bool use_ubx_limits)
+{
+    try
+    {
+        const auto range = query();
+        double min = range.start() * scale;
+        double max = range.stop() * scale;
+        if (use_ubx_limits)
+        {
+            min = (std::max)(min, fallback.min);
+            max = (std::min)(max, fallback.max);
+        }
+        if (std::isfinite(min) && std::isfinite(max) && min <= max)
+            return {min, max};
+    }
+    catch (const std::exception&)
+    {
+        // Range metadata is optional. Tuning and readback use the existing UHD path.
+    }
+    return fallback;
+}
+
 void issueRxCommand(uhd::rx_streamer& stream, const uhd::stream_cmd_t& command, const char* name,
                     uint64_t generation)
 {
@@ -113,11 +136,17 @@ void USRPDevice::PublishInfo(ReceiverInfo info)
 USRPDevice::ReceiverInfo USRPDevice::ReadReceiverInfo(size_t channel)
 {
     const auto metadata = usrp_device_->get_usrp_rx_info(channel);
-    return {{usrp_device_->get_rx_freq(channel), usrp_device_->get_rx_rate(channel),
+    ReceiverInfo info{{usrp_device_->get_rx_freq(channel), usrp_device_->get_rx_rate(channel),
              usrp_device_->get_rx_gain(channel), channel, usrp_device_->get_rx_antenna(channel)},
             usrp_device_->get_rx_num_channels(), usrp_device_->get_rx_antennas(channel),
             metadata.get("mboard_id", "USRP"), metadata.get("mboard_serial", ""),
             metadata.get("rx_subdev_name", ""), usrp_device_->get_master_clock_rate()};
+    const bool ubx = info.subdevice.find("UBX") != std::string::npos;
+    info.frequency_mhz = controlRange([&] { return usrp_device_->get_rx_freq_range(channel); },
+                                      1e-6, info.frequency_mhz, ubx);
+    info.gain_db = controlRange([&] { return usrp_device_->get_rx_gain_range(channel); },
+                                1, info.gain_db, ubx);
+    return info;
 }
 
 void USRPDevice::ApplySettings(const rx::Settings& settings)

@@ -1,80 +1,61 @@
 #include "PlotFunctions.h"
 #include "imgui/implot.h"
 
+#include <cstdio>
+
 namespace {
 
-const std::vector<double> FREQUENCIES = std::vector<double>{5, 10, 60, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000, 2100, 2200,
-2300, 2400, 2500, 2600, 2700, 2800, 2900, 3000, 3100, 3200, 3300, 3400, 3500, 3600, 3700, 3800, 3900, 4000, 4100, 4200, 4300, 4400, 4500, 4600, 4700, 4800, 4900,
-5000, 5100, 5200, 5300, 5400, 5500, 5600, 5700, 5800, 5900, 6000, 6100 };
-
-
-
-const std::vector<double> CALIBRATION_COEFFICIENTS = std::vector<double>{ -89.25,-89.25, -85.34, -85.26,-83.87,-84.35,-84.12,-90.93,-91.42,-90.74,-88.92,-88.76,-88.78,-86.92,-87.25,-86.40,-84.09,-88.26,-87.70,-86.66,-87.57,-87.00,-84.34,-85.24,-84.23,-82.33,-83.05,-81.93,-80.66,-81.13,-80.41,-78.67,-79.06,-79.49,-79.38,
--79.98,-79.33,-78.71,-80.38,-79.19,-77.03,-77.82,-76.49,-75.89,-75.33,-73.47,-73.95,-73.14,-72.52,-72.86,-72.66,-72.43,-72.73,-73.22,-71.93,-72.42,-72.88,-70.58,-71.29,-70.49,-67.79,-66.98,-63.42 };
-
-template<typename T>
-std::vector<T> log_lin_interp(const std::vector<T>& frequencies)
+void drawPeakLabel(double frequency_khz, double level_dbfs)
 {
-	std::vector<T> result(frequencies.size());
-	for (size_t i = 0; i < result.size(); i++)
-	{
-		T f = frequencies[i];
-		for (size_t j = 0; j < FREQUENCIES.size()-1; j++)
-		{
-			if (f >= FREQUENCIES[j] && f < FREQUENCIES[j + 1])
-			{
-				T a = CALIBRATION_COEFFICIENTS[j];
-				T b = CALIBRATION_COEFFICIENTS[j + 1];
-				T f_a = FREQUENCIES[j];
-				T f_b = FREQUENCIES[j + 1];
-				result[i] = (b*std::log10(f/f_a) + a*std::log10(f_b/f))/std::log10(f_b / f_a);
-				break;
-			}
-		}
-	}
-	return result;
+    char label[80];
+    std::snprintf(label, sizeof(label), "%.6f MHz | %.2f dBFS-like", frequency_khz / 1e3, level_dbfs);
+    const auto bounds = ImPlot::GetPlotSize();
+    const auto origin = ImPlot::GetPlotPos();
+    const auto size = ImGui::CalcTextSize(label);
+    constexpr float horizontal_padding = 4;
+    if (size.x + 2 * horizontal_padding > bounds.x || size.y > bounds.y)
+        return;
+
+    const float peak_x = ImPlot::PlotToPixels(frequency_khz, level_dbfs).x;
+    const float x = std::clamp(peak_x - size.x / 2, origin.x + horizontal_padding,
+        origin.x + bounds.x - size.x - horizontal_padding);
+    const float y = origin.y + (std::min)(18.0f, bounds.y - size.y);
+    ImPlot::PushPlotClipRect();
+    ImPlot::GetPlotDrawList()->AddText(ImVec2(x, y), ImGui::GetColorU32(ImGuiCol_Text), label);
+    ImPlot::PopPlotClipRect();
 }
 
 }
 
 void FFTPlot(const std::vector<float>& bins, const rx::Settings& rf,
-             bool narrow_span, bool marker_to_peak, bool legacy_correction)
+             bool narrow_span, bool marker_to_peak, float height)
 {
     if (bins.empty() || rf.rate_hz <= 0) return;
     const double center_khz = rf.frequency_hz / 1e3;
     const double bin_hz = rf.rate_hz / bins.size();
     std::vector<double> frequency(bins.size());
     std::vector<double> level(bins.size());
-    std::vector<double> mhz;
-    if (legacy_correction) mhz.resize(bins.size());
     for (size_t i = 0; i < bins.size(); ++i)
     {
         frequency[i] = (rf.frequency_hz - rf.rate_hz / 2 + i * bin_hz) / 1e3;
         level[i] = rx::fftLevelDbfs(bins[i]);
-        if (legacy_correction) mhz[i] = frequency[i] / 1e3;
-    }
-    if (legacy_correction)
-    {
-        const auto correction = log_lin_interp(mhz);
-        for (size_t i = 0; i < bins.size(); ++i)
-            level[i] = bins[i] + correction[i] - rf.rx_gain_db;
     }
 
     auto* options = ImGui::GetStateStorage();
     const auto x_id = ImGui::GetID("##spectrumAutoX");
     const auto y_id = ImGui::GetID("##spectrumAutoY");
     int x_axis = options->GetInt(x_id, ImPlotAxisFlags_AutoFit);
-    int y_axis = options->GetInt(y_id, ImPlotAxisFlags_AutoFit);
+    int y_axis = options->GetInt(y_id, ImPlotAxisFlags_None);
     if (ImGui::CheckboxFlags("Auto fit frequency", &x_axis, ImPlotAxisFlags_AutoFit))
         options->SetInt(x_id, x_axis);
     ImGui::SameLine();
     if (ImGui::CheckboxFlags("Auto fit level", &y_axis, ImPlotAxisFlags_AutoFit))
         options->SetInt(y_id, y_axis);
 
-    if (ImPlot::BeginPlot("##Spectrum", ImVec2(-1, -1), ImPlotFlags_NoLegend))
+    if (ImPlot::BeginPlot("##Spectrum", ImVec2(-1, height), ImPlotFlags_NoLegend))
     {
-        ImPlot::SetupAxes("Frequency (kHz)", legacy_correction ? "Legacy corrected level (dB)" : "FFT magnitude (dBFS-like)",
-                          x_axis, y_axis);
+        ImPlot::SetupAxes("Frequency (kHz)", "FFT magnitude (dBFS-like)", x_axis, y_axis);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, -120, 0, ImPlotCond_Once);
         if (narrow_span)
             ImPlot::SetupAxisLimits(ImAxis_X1, center_khz - 10.0, center_khz + 10.0, ImGuiCond_Always);
         ImPlot::PlotLine("Spectrum", frequency.data(), level.data(), static_cast<int>(bins.size()));
@@ -85,8 +66,7 @@ void FFTPlot(const std::vector<float>& bins, const rx::Settings& rf,
             {
                 const auto x = frequency[peak - level.begin()];
                 ImPlot::PlotScatter("Peak", &x, &*peak, 1);
-                ImPlot::Annotation(x, *peak, ImVec4(0.15f, 0.15f, 0.15f, 1), ImVec2(0, -10),
-                                   true, "%.3f MHz | %.2f dB", x / 1e3, *peak);
+                drawPeakLabel(x, *peak);
             }
         }
         ImPlot::EndPlot();

@@ -44,6 +44,12 @@ public:
         }
     }
 
+    void clear()
+    {
+        data_.clear();
+        width_ = 0;
+    }
+
     std::span<const float> data() const { return data_; }
     int width() const { return width_; }
     const rx::Settings& settings() const { return settings_; }

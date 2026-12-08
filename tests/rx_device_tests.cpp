@@ -62,6 +62,15 @@ void usrp::multi_usrp::set_rx_gain(double db, size_t channel) { radio.settings.a
 double usrp::multi_usrp::get_rx_freq(size_t channel) const { return radio.settings.at(channel).frequency_hz; }
 double usrp::multi_usrp::get_rx_rate(size_t channel) const { return radio.settings.at(channel).rate_hz; }
 double usrp::multi_usrp::get_rx_gain(size_t channel) const { return radio.settings.at(channel).rx_gain_db; }
+range_t usrp::multi_usrp::get_rx_freq_range(size_t channel) const
+{
+    return channel == 0 ? range_t{0, 6.1e9} : range_t{50e6, 5.7e9};
+}
+range_t usrp::multi_usrp::get_rx_gain_range(size_t channel) const
+{
+    if (channel == 0) throw std::runtime_error("No mock gain range");
+    return {2, 30};
+}
 std::string usrp::multi_usrp::get_rx_antenna(size_t channel) const { return radio.settings.at(channel).antenna; }
 void usrp::multi_usrp::set_rx_antenna(const std::string& antenna, size_t channel)
 {
@@ -150,8 +159,15 @@ void requireFrame(USRPDevice& device, SpectrumDisplay& view, size_t channel)
 
 void selectFrontend(USRPDevice& device)
 {
-    CHECK(device.GetReceiverInfo().channels == 2);
-    CHECK(device.SetRxChannel(1) && device.GetReceiverInfo().subdevice == "UBX slot B");
+    const auto initial = device.GetReceiverInfo();
+    CHECK(initial.channels == 2);
+    CHECK(initial.frequency_mhz.min == 10 && initial.frequency_mhz.max == 6000);
+    CHECK(initial.gain_db.min == 0 && initial.gain_db.max == 31.5);
+    CHECK(device.SetRxChannel(1));
+    const auto selected = device.GetReceiverInfo();
+    CHECK(selected.subdevice == "UBX slot B");
+    CHECK(selected.frequency_mhz.min == 50 && selected.frequency_mhz.max == 5700);
+    CHECK(selected.gain_db.min == 2 && selected.gain_db.max == 30);
     CHECK(device.SetRxAntenna("TX/RX"));
     CHECK(device.SetFrequency(918) == 918);
     CHECK(device.SetSamplingRate(10) == 10);

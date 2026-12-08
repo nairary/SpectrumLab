@@ -9,12 +9,6 @@
     <ClCompile Include="Source\Application.cpp">
       <Filter>Source</Filter>
     </ClCompile>
-    <ClCompile Include="Source\Core.cpp">
-      <Filter>Source</Filter>
-    </ClCompile>
-    <ClCompile Include="Source\EspSdrReceiver.cpp">
-      <Filter>Source</Filter>
-    </ClCompile>
     <ClCompile Include="Source\IqRecording.cpp">
       <Filter>Source</Filter>
     </ClCompile>
@@ -22,9 +16,6 @@
       <Filter>Source</Filter>
     </ClCompile>
     <ClCompile Include="Source\ReaTimeFFT.cpp">
-      <Filter>Source</Filter>
-    </ClCompile>
-    <ClCompile Include="Source\RealTimeViewer.cpp">
       <Filter>Source</Filter>
     </ClCompile>
     <ClCompile Include="Source\SignalMeasurement.cpp">
@@ -65,16 +56,7 @@
     <ClInclude Include="Source\Application.h">
       <Filter>Headers</Filter>
     </ClInclude>
-    <ClInclude Include="Source\Core.h">
-      <Filter>Headers</Filter>
-    </ClInclude>
-    <ClInclude Include="Source\EspSdrReceiver.h">
-      <Filter>Headers</Filter>
-    </ClInclude>
     <ClInclude Include="Source\IqAccumulator.h">
-      <Filter>Headers</Filter>
-    </ClInclude>
-    <ClInclude Include="Source\IqQueue.h">
       <Filter>Headers</Filter>
     </ClInclude>
     <ClInclude Include="Source\IqRecording.h">
@@ -84,9 +66,6 @@
       <Filter>Headers</Filter>
     </ClInclude>
     <ClInclude Include="Source\ReaTimeFFT.h">
-      <Filter>Headers</Filter>
-    </ClInclude>
-    <ClInclude Include="Source\RealTimeViewer.h">
       <Filter>Headers</Filter>
     </ClInclude>
     <ClInclude Include="Source\RxDiagnostics.h">

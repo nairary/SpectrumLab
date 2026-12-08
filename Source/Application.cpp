@@ -1,21 +1,34 @@
 #include "Application.h"
 #include "imgui/imgui.h"
+#include "imgui/imgui_internal.h"
 #include "imgui/imgui_impl_glfw.h"
 #include "imgui/imgui_impl_opengl3.h"
 #include <GLFW/glfw3.h>
 #include "imgui/implot.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 
 namespace {
 
-void layoutWindow(float x, float y, float width, float height)
+void showWorkspace()
 {
+    const ImGuiID workspace = ImHashStr("SpectrumLab UHD workspace");
     const auto* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + x, viewport->WorkPos.y + y), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_FirstUseEver);
+    if (!ImGui::DockBuilderGetNode(workspace))
+    {
+        ImGui::DockBuilderAddNode(workspace, ImGuiDockNodeFlags_DockSpace);
+        ImGui::DockBuilderSetNodeSize(workspace, viewport->WorkSize);
+        ImGuiID receiver, spectrum;
+        const float fraction = std::clamp(382.0f / viewport->WorkSize.x, 0.2f, 0.42f);
+        ImGui::DockBuilderSplitNode(workspace, ImGuiDir_Left, fraction, &receiver, &spectrum);
+        ImGui::DockBuilderDockWindow("Receiver", receiver);
+        ImGui::DockBuilderDockWindow("Spectrum", spectrum);
+        ImGui::DockBuilderFinish(workspace);
+    }
+    ImGui::DockSpaceOverViewport(workspace, viewport);
 }
 
 const char* spectrumStatus(rx::SpectrumState status)
@@ -66,19 +79,12 @@ Application::Application(int width, int height)
     ImGui_ImplGlfw_InitForOpenGL(window_, true);
     ImGui_ImplOpenGL3_Init("#version 130");
 
-#if defined(_WIN32)
-    esp_ = std::make_unique<EspSdrReceiver>(esp_monitor_);
-#endif
 }
 
 Application::~Application()
 {
     if (connection_.joinable()) connection_.join();
     if (usrp_) usrp_->StopStream();
-#if defined(_WIN32)
-    StopEsp();
-    if (esp_texture_) glDeleteTextures(1, &esp_texture_);
-#endif
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImPlot::DestroyContext();
@@ -113,7 +119,6 @@ void Application::ConnectReceiver()
 
 void Application::ShowReceiver()
 {
-    layoutWindow(12, 12, 382, 540);
     if (ImGui::Begin("Receiver"))
     {
         if (!connected_.load())
@@ -157,18 +162,30 @@ void Application::ShowReceiver()
             ImGui::EndDisabled();
             if (state != rx::State::Idle) ImGui::TextDisabled("Stop monitoring to change the RX channel or antenna");
 
-            ImGui::BeginDisabled(state != rx::State::Idle && status != rx::SpectrumState::Live);
-            // Keep each edit in ImGui until Enter or the next deactivation.
-            static double frequency = 0, gain = 0;
-            static bool editing_frequency = false, editing_gain = false;
-            if (!editing_frequency) frequency = info.settings.frequency_hz / 1e6;
-            if (!editing_gain) gain = info.settings.rx_gain_db;
-            ImGui::InputDouble("Frequency (MHz)", &frequency, 0, 0, "%.6f");
-            if (ImGui::IsItemDeactivatedAfterEdit()) apply([&] { usrp_->SetFrequency(frequency); });
-            editing_frequency = ImGui::IsItemActive();
-            ImGui::InputDouble("RX gain (dB)", &gain, 0, 0, "%.1f");
-            if (ImGui::IsItemDeactivatedAfterEdit()) apply([&] { usrp_->SetRXGain(gain); });
-            editing_gain = ImGui::IsItemActive();
+            const bool can_edit = state == rx::State::Idle || status == rx::SpectrumState::Live;
+            ImGui::BeginDisabled(!can_edit);
+            const auto actual_frequency = info.settings.frequency_hz / 1e6;
+            if (!editing_frequency_) frequency_ = actual_frequency;
+            if (!editing_gain_) gain_ = info.settings.rx_gain_db;
+            constexpr auto slider_flags = ImGuiSliderFlags_AlwaysClamp;
+            const auto& frequency_range = info.frequency_mhz;
+            ImGui::BeginDisabled(frequency_range.min == frequency_range.max);
+            ImGui::SliderScalar("Frequency (MHz)", ImGuiDataType_Double, &frequency_,
+                                &frequency_range.min, &frequency_range.max, "%.6f", slider_flags);
+            if (can_edit && frequency_range.min != frequency_range.max && ImGui::IsItemDeactivatedAfterEdit() && frequency_ != actual_frequency)
+                apply([&] { frequency_ = usrp_->SetFrequency(frequency_); });
+            editing_frequency_ = ImGui::IsItemActive();
+            ImGui::EndDisabled();
+
+            const auto& gain_range = info.gain_db;
+            ImGui::BeginDisabled(gain_range.min == gain_range.max);
+            if (ImGui::SliderScalar("RX gain (dB)", ImGuiDataType_Double, &gain_,
+                                    &gain_range.min, &gain_range.max, "%.1f", slider_flags))
+                gain_ = std::clamp(std::round(gain_ * 2) / 2, gain_range.min, gain_range.max);
+            if (can_edit && gain_range.min != gain_range.max && ImGui::IsItemDeactivatedAfterEdit() && gain_ != info.settings.rx_gain_db)
+                apply([&] { gain_ = usrp_->SetRXGain(gain_); });
+            editing_gain_ = ImGui::IsItemActive();
+            ImGui::EndDisabled();
 
             char label[32];
             std::snprintf(label, sizeof(label), "%.3f MS/s", info.settings.rate_hz / 1e6);
@@ -236,15 +253,10 @@ void Application::ShowReceiver()
 
 void Application::ShowSpectrum()
 {
-    if (connected_ && spectrum_.refresh([&](auto& bins, auto& settings) {
-            return usrp_->TakeSpectrumFrame(bins, settings);
-        }))
-        spectrogram_.update(spectrum_.bins, spectrum_.settings);
+    const bool fresh_frame = connected_ && spectrum_.refresh([&](auto& bins, auto& settings) {
+        return usrp_->TakeSpectrumFrame(bins, settings);
+    });
 
-    const auto viewport_size = ImGui::GetMainViewport()->WorkSize;
-    const auto width = (std::max)(280.0f, viewport_size.x - 418);
-    const auto height = (std::max)(220.0f, viewport_size.y / 2 - 22);
-    layoutWindow(406, 12, width, height);
     if (ImGui::Begin("Spectrum"))
     {
         ImGui::Checkbox("Peak marker", &marker_);
@@ -252,161 +264,33 @@ void Application::ShowSpectrum()
         ImGui::Checkbox("20 kHz span", &narrow_span_);
         ImGui::SameLine();
         if (ImGui::Checkbox("Average", &spectrum_.average.enabled)) spectrum_.average.reset();
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Spectrogram", &show_spectrogram_) && !show_spectrogram_)
+            spectrogram_.clear();
         if (spectrum_.average.enabled && ImGui::SliderFloat("Averaging time (s)", &spectrum_.average.seconds, 0.1f, 30))
             spectrum_.average.reset();
-        ImGui::Checkbox("Legacy display correction", &legacy_correction_);
+
+        if (show_spectrogram_ && fresh_frame)
+            spectrogram_.update(spectrum_.bins, spectrum_.settings);
+
         if (spectrum_.bins.empty()) ImGui::TextDisabled("Start monitoring to display FFT data");
         else
         {
             const auto& rf = spectrum_.settings;
             ImGui::Text("%.6f MHz  |  %.3f MS/s  |  %.1f dB  |  RX %zu %s",
                         rf.frequency_hz / 1e6, rf.rate_hz / 1e6, rf.rx_gain_db, rf.channel, rf.antenna.c_str());
-            FFTPlot(spectrum_.average.display(spectrum_.bins), rf, narrow_span_, marker_, legacy_correction_);
+            const float plot_height = show_spectrogram_ ? ImGui::GetContentRegionAvail().y * 0.46f : -1;
+            FFTPlot(spectrum_.average.display(spectrum_.bins), rf, narrow_span_, marker_, plot_height);
+        }
+        if (show_spectrogram_)
+        {
+            ImGui::SeparatorText("Spectrogram");
+            if (spectrogram_.data().empty()) ImGui::TextDisabled("Waiting for a fresh FFT");
+            else SpectrogramPlot(spectrogram_);
         }
     }
     ImGui::End();
-
-    layoutWindow(406, height + 24, width, height);
-    if (ImGui::Begin("Spectrogram"))
-    {
-        if (spectrogram_.data().empty()) ImGui::TextDisabled("Waiting for spectrum history");
-        else SpectrogramPlot(spectrogram_);
-    }
-    ImGui::End();
 }
-
-#if defined(_WIN32)
-void Application::StartEsp()
-{
-    if (esp_capture_.joinable()) esp_capture_.join();
-    esp_->startStream();
-    if (esp_mode_ == 0)
-        esp_capture_ = std::jthread(&EspSdrReceiver::StreamIQData, esp_.get(),
-            std::ref(esp_fft_), std::ref(esp_fft_ready_), std::ref(esp_mutex_));
-    else
-        esp_capture_ = std::jthread(&EspSdrReceiver::StreamImages, esp_.get(),
-            std::ref(esp_image_), std::ref(esp_image_ready_), std::ref(esp_mutex_));
-}
-
-void Application::StopEsp()
-{
-    esp_->stopStream();
-    if (esp_capture_.joinable()) esp_capture_.join();
-}
-
-void Application::ShowEsp()
-{
-    layoutWindow(12, 564, 382, 300);
-    if (ImGui::Begin("ESP-SDR"))
-    {
-        if (!esp_->isConnected())
-        {
-            ImGui::InputText("Serial port", esp_port_.data(), esp_port_.size());
-            if (ImGui::Button("Connect ESP-SDR") && esp_->connect(esp_port_.data()))
-            {
-                esp_rate_ = static_cast<int>(esp_->getSampleRate());
-                esp_info_ = esp_->getInfo();
-                esp_limits_ = esp_->getLimits();
-            }
-            if (!esp_->lastError().empty()) ImGui::TextWrapped("%s", esp_->lastError().c_str());
-        }
-        else
-        {
-            const bool streaming = esp_->isStreaming();
-            // Wait for the worker after a device/read error before sending serial commands.
-            if (!streaming && esp_capture_.joinable()) esp_capture_.join();
-            if (ImGui::CollapsingHeader("Device information"))
-            {
-                ImGui::TextWrapped("%s", esp_info_.c_str());
-                ImGui::TextWrapped("%s", esp_limits_.c_str());
-            }
-            ImGui::SliderInt("Frequency (MHz)", &esp_frequency_, 100, 6000);
-            const bool retune = ImGui::IsItemDeactivatedAfterEdit();
-            ImGui::SliderInt("Bandwidth (MHz)", &esp_bandwidth_, 11, 48);
-            const bool change_bandwidth = ImGui::IsItemDeactivatedAfterEdit();
-            ImGui::SliderInt("Gain", &esp_gain_, 0, 81);
-            const bool change_gain = ImGui::IsItemDeactivatedAfterEdit();
-            constexpr const char* rates[] = {"80 MS/s", "40 MS/s", "20 MS/s", "10 MS/s", "8 MS/s", "4 MS/s"};
-            const bool change_rate = ImGui::Combo("Sample rate", &esp_rate_, rates, IM_ARRAYSIZE(rates));
-            const int previous_mode = esp_mode_;
-            ImGui::RadioButton("FFT", &esp_mode_, 0);
-            ImGui::SameLine();
-            ImGui::RadioButton("Image", &esp_mode_, 1);
-            if (retune || change_bandwidth || change_gain || change_rate || previous_mode != esp_mode_)
-            {
-                if (streaming) StopEsp();
-                if (retune) esp_->setFrequency(esp_frequency_);
-                if (change_bandwidth) esp_->setBandwidth(esp_bandwidth_);
-                if (change_gain) esp_->setManualGain(esp_gain_);
-                if (change_rate) esp_->setSampleRate(esp_rate_);
-                esp_average_.reset();
-                esp_fft_ready_ = false;
-                esp_image_ready_ = false;
-                if (streaming) StartEsp();
-            }
-            if (!streaming && ImGui::Button("Start ESP-SDR")) StartEsp();
-            if (streaming && ImGui::Button("Stop ESP-SDR")) StopEsp();
-            ImGui::SameLine();
-            if (ImGui::Button("Disconnect ESP-SDR"))
-            {
-                StopEsp();
-                esp_->disconnect();
-            }
-            if (!esp_->isStreaming() && !esp_->lastError().empty())
-                ImGui::TextWrapped("%s", esp_->lastError().c_str());
-        }
-    }
-    ImGui::End();
-
-    if (!esp_->isStreaming()) return;
-    if (esp_mode_ == 0)
-    {
-        if (ImGui::Begin("ESP-SDR Spectrum"))
-        {
-            const auto rate = EspSdrReceiver::sampleRate(esp_rate_);
-            if (ImGui::Checkbox("Average", &esp_average_.enabled)) esp_average_.reset();
-            if (esp_fft_ready_)
-            {
-                std::lock_guard lock(esp_mutex_);
-                esp_bins_.swap(esp_fft_);
-                esp_fft_ready_ = false;
-                esp_average_.update(esp_bins_, rate);
-            }
-            FFTPlot(esp_average_.display(esp_bins_), {esp_frequency_ * 1e6, rate, 0, 0, {}}, false, false, true);
-        }
-        ImGui::End();
-    }
-    else
-    {
-        if (ImGui::Begin("ESP-SDR Image"))
-        {
-            if (esp_image_ready_)
-            {
-                cv::Mat image;
-                {
-                    std::lock_guard lock(esp_mutex_);
-                    image = esp_image_;
-                    esp_image_ready_ = false;
-                }
-                if (!image.empty())
-                {
-                    if (!esp_texture_) glGenTextures(1, &esp_texture_);
-                    glBindTexture(GL_TEXTURE_2D, esp_texture_);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                    const auto format = image.channels() == 1 ? GL_LUMINANCE : GL_RGB;
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, image.cols, image.rows, 0, format, GL_UNSIGNED_BYTE, image.ptr());
-                    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-                    glBindTexture(GL_TEXTURE_2D, 0);
-                }
-            }
-            if (esp_texture_) ImGui::Image((ImTextureID)(intptr_t)esp_texture_, ImGui::GetContentRegionAvail());
-        }
-        ImGui::End();
-    }
-}
-#endif
 
 void Application::Run()
 {
@@ -421,12 +305,9 @@ void Application::Run()
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
-        ImGui::DockSpaceOverViewport();
+        showWorkspace();
         ShowReceiver();
         ShowSpectrum();
-#if defined(_WIN32)
-        ShowEsp();
-#endif
         ImGui::Render();
 
         int width, height;

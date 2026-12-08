@@ -70,6 +70,13 @@ private:
     bool starved_ = false;
 };
 
+struct range_t
+{
+    double first, last;
+    double start() const { return first; }
+    double stop() const { return last; }
+};
+
 namespace usrp {
 class multi_usrp
 {
@@ -84,6 +91,8 @@ public:
     double get_rx_freq(size_t channel) const;
     double get_rx_rate(size_t channel) const;
     double get_rx_gain(size_t channel) const;
+    range_t get_rx_freq_range(size_t channel) const;
+    range_t get_rx_gain_range(size_t channel) const;
     size_t get_rx_num_channels() const { return 2; }
     std::string get_rx_antenna(size_t channel) const;
     std::vector<std::string> get_rx_antennas(size_t) const { return {"RX2", "TX/RX"}; }
