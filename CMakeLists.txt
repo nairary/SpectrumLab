@@ -39,6 +39,7 @@ if(SPECTRUMLAB_BUILD_APP)
     target_link_libraries(SpectrumLab PRIVATE "${UHD_LIBRARY}" "${FFTW3F_LIBRARY}" "${GLFW_LIBRARY}"
         OpenGL::GL Threads::Threads "${CMAKE_DL_LIBS}")
     if(WIN32)
+        target_link_libraries(SpectrumLab PRIVATE winmm)
         target_compile_definitions(SpectrumLab PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
             _ITERATOR_DEBUG_LEVEL=0 _SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING)
         set_property(TARGET SpectrumLab PROPERTY MSVC_RUNTIME_LIBRARY MultiThreadedDLL)

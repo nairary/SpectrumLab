@@ -4,6 +4,22 @@
 
 enum class SweepDetector { PositivePeak, RMS, Average };
 
+struct SweepCaptureSettings
+{
+    int leadMs = 50;
+    int drainMs = 20;
+    int quietReads = 2;
+
+    bool immediate = false, reuse = false, highResolution = false;
+    bool operator==(const SweepCaptureSettings&) const = default;
+
+    bool valid() const
+    {
+        return leadMs >= 2 && leadMs <= 50 && drainMs >= 1 && drainMs <= 20 &&
+               quietReads >= 1 && quietReads <= 8;
+    }
+};
+
 struct SweepConfig
 {
     static constexpr std::size_t minPoints = 2;
@@ -19,4 +35,6 @@ struct SweepConfig
     double overlap = 0.5;
     double gainDb = 0;
     double sampleRateHz = 100e6;
+    SweepCaptureSettings capture;
+    bool operator==(const SweepConfig&) const = default;
 };

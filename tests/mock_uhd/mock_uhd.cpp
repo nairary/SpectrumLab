@@ -19,6 +19,7 @@ std::string rx_metadata_t::strerror() const
     case ERROR_CODE_NONE: return "NONE";
     case ERROR_CODE_TIMEOUT: return "TIMEOUT";
     case ERROR_CODE_OVERFLOW: return out_of_sequence ? "OUT_OF_SEQUENCE" : "OVERFLOW";
+    case ERROR_CODE_LATE_COMMAND: return "LATE_COMMAND";
     default: return "BROKEN_CHAIN";
     }
 }
@@ -113,7 +114,8 @@ void rx_streamer::issue_stream_cmd(const stream_cmd_t& cmd)
     CHECK(owner_ == std::this_thread::get_id());
     if (cmd.stream_mode != stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS)
     {
-        CHECK(cmd_.stream_mode == stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS && !cmd.stream_now);
+        CHECK(cmd_.stream_mode == stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS ||
+              (cmd_.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE && offset_ == cmd_.num_samps));
         sequence_ = 0;
         offset_ = 0;
         starved_ = radio.starve_starts > 0;
@@ -121,6 +123,7 @@ void rx_streamer::issue_stream_cmd(const stream_cmd_t& cmd)
         if (cmd.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE)
         {
             CHECK(cmd.num_samps > 0);
+            radio.last_lead_ms = std::lround(1000 * (cmd.time_spec.get_real_secs() - (radio.clock - 1)));
             ++radio.sweep_starts;
         }
         else
@@ -132,14 +135,17 @@ void rx_streamer::issue_stream_cmd(const stream_cmd_t& cmd)
         residual_ = 1;
     }
     cmd_ = cmd;
+    if (cmd.stream_now && cmd.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE)
+        cmd_.time_spec = time_spec_t(radio.clock++);
 }
 
-size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double)
+size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double timeout_seconds)
 {
     CHECK(owner_ == std::this_thread::get_id());
     const auto timeout = [&]() -> size_t { md.error_code = rx_metadata_t::ERROR_CODE_TIMEOUT; return 0; };
     if (cmd_.stream_mode == stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS)
     {
+        radio.last_drain_ms = std::lround(1000 * timeout_seconds);
         if (residual_ > 0 && radio.fail_drain.exchange(false))
         {
             md.error_code = rx_metadata_t::ERROR_CODE_BROKEN_CHAIN;
@@ -152,10 +158,15 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double)
     if (starved_) { std::this_thread::sleep_for(12ms); return timeout(); }
 
     const double rate = radio.settings[channel_].rate_hz;
-    const bool stale = sequence_++ == 0;
+    const bool stale = sequence_++ == 0 && !cmd_.stream_now;
     const bool finite = cmd_.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE;
     if (finite && offset_ == cmd_.num_samps) return timeout();
     const auto fault = finite && !stale ? radio.sweep_fault.load() : SweepFault::None;
+    if (fault == SweepFault::Late)
+    {
+        md.error_code = rx_metadata_t::ERROR_CODE_LATE_COMMAND;
+        return 0;
+    }
     if (fault == SweepFault::Timeout) return timeout();
     if (fault == SweepFault::Overflow || fault == SweepFault::Sequence)
     {
@@ -164,10 +175,12 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double)
         return 0;
     }
 
+    md.start_of_burst = !stale && offset_ == 0 && fault != SweepFault::NoSob;
     md.has_time_spec = true;
     const size_t gap = fault == SweepFault::Gap && offset_ != 0 ? 12 : 0;
     md.time_spec = stale ? time_spec_t(cmd_.time_spec.get_real_secs() - 0.04) :
         cmd_.time_spec + time_spec_t::from_ticks(offset_ + gap, rate);
+    if (fault == SweepFault::ReplayedBurst) md.time_spec = time_spec_t::from_ticks(offset_, rate);
     if (fault == SweepFault::Untimed) md.has_time_spec = false;
     if (finite)
     {
@@ -190,7 +203,7 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double)
         if (finite)
         {
             radio.sweep_samples += size;
-            md.end_of_burst = offset_ == cmd_.num_samps || fault == SweepFault::EarlyEnd;
+            md.end_of_burst = fault != SweepFault::NoEob && (offset_ == cmd_.num_samps || fault == SweepFault::EarlyEnd);
         }
     }
     std::this_thread::sleep_for(1ms);

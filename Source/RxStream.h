@@ -147,7 +147,8 @@ struct Statistics
 // Run by the receive owner after STOP. recv consumes both buffered payload
 // and deferred UHD errors. EOB alone can leave more metadata behind.
 template<class Receive>
-void drain(Receive&& receive, std::chrono::milliseconds budget = std::chrono::milliseconds(750))
+void drain(Receive&& receive, std::chrono::milliseconds budget = std::chrono::milliseconds(750),
+           unsigned required_quiet_reads = 2)
 {
     const auto until = std::chrono::steady_clock::now() + budget;
     unsigned quiet_reads = 0;
@@ -158,7 +159,7 @@ void drain(Receive&& receive, std::chrono::milliseconds budget = std::chrono::mi
             throw FatalMetadata("Fatal UHD metadata during drain: " + read.detail);
         if (read.count == 0 && read.error == Error::Timeout && !read.discontinuous())
         {
-            if (++quiet_reads == 2)
+            if (++quiet_reads == required_quiet_reads)
                 return;
         }
         else
