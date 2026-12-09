@@ -1,14 +1,16 @@
 #include "PlotFunctions.h"
+#include "SweepEngine.h"
 #include "imgui/implot.h"
 
 #include <cstdio>
+#include <span>
 
 namespace {
 
-void drawPeakLabel(double frequency_khz, double level_dbfs)
+void drawPeakLabel(double axis_frequency, double frequency_mhz, double level, const char* units)
 {
     char label[80];
-    std::snprintf(label, sizeof(label), "%.6f MHz | %.2f dBFS-like", frequency_khz / 1e3, level_dbfs);
+    std::snprintf(label, sizeof(label), "%.6f MHz | %.2f %s", frequency_mhz, level, units);
     const auto bounds = ImPlot::GetPlotSize();
     const auto origin = ImPlot::GetPlotPos();
     const auto size = ImGui::CalcTextSize(label);
@@ -16,7 +18,7 @@ void drawPeakLabel(double frequency_khz, double level_dbfs)
     if (size.x + 2 * horizontal_padding > bounds.x || size.y > bounds.y)
         return;
 
-    const float peak_x = ImPlot::PlotToPixels(frequency_khz, level_dbfs).x;
+    const float peak_x = ImPlot::PlotToPixels(axis_frequency, level).x;
     const float x = std::clamp(peak_x - size.x / 2, origin.x + horizontal_padding,
         origin.x + bounds.x - size.x - horizontal_padding);
     const float y = origin.y + (std::min)(18.0f, bounds.y - size.y);
@@ -66,8 +68,67 @@ void FFTPlot(const std::vector<float>& bins, const rx::Settings& rf,
             {
                 const auto x = frequency[peak - level.begin()];
                 ImPlot::PlotScatter("Peak", &x, &*peak, 1);
-                drawPeakLabel(x, *peak);
+                drawPeakLabel(x, x / 1e3, *peak, "dBFS-like");
             }
+        }
+        ImPlot::EndPlot();
+    }
+}
+
+void SweepPlot(const SweepResult& result, bool marker_to_peak)
+{
+    const std::span<const SweepPoint> points(result.points);
+    if (points.empty()) return;
+
+    auto* options = ImGui::GetStateStorage();
+    const auto x_id = ImGui::GetID("##sweepAutoX");
+    const auto y_id = ImGui::GetID("##sweepAutoY");
+    int x_axis = options->GetInt(x_id, ImPlotAxisFlags_AutoFit);
+    int y_axis = options->GetInt(y_id, ImPlotAxisFlags_None);
+    if (ImGui::CheckboxFlags("Auto fit frequency", &x_axis, ImPlotAxisFlags_AutoFit))
+        options->SetInt(x_id, x_axis);
+    ImGui::SameLine();
+    if (ImGui::CheckboxFlags("Auto fit level", &y_axis, ImPlotAxisFlags_AutoFit))
+        options->SetInt(y_id, y_axis);
+
+    if (ImPlot::BeginPlot("##FFT Sweep", ImVec2(-1, -1), ImPlotFlags_NoLegend))
+    {
+        ImPlot::SetupAxes("Frequency (MHz)", "Level (dBFS)", x_axis, y_axis);
+        ImPlot::SetupAxisLimits(ImAxis_X1, points.front().frequencyHz / 1e6,
+                                points.back().frequencyHz / 1e6, ImPlotCond_Once);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, -120, 0, ImPlotCond_Once);
+
+        const auto valid = [](const SweepPoint& point) { return point.valid && std::isfinite(point.levelDbfs); };
+        const auto getter = [](int index, void* data) {
+            const auto& point = (*static_cast<const std::span<const SweepPoint>*>(data))[index];
+            return ImPlotPoint(point.frequencyHz / 1e6, point.levelDbfs);
+        };
+        const SweepPoint* peak = nullptr;
+        // Draw each contiguous run independently so the plot does not bridge an invalid point.
+        for (std::size_t next = 0; next < points.size();)
+        {
+            if (!valid(points[next]))
+            {
+                ++next;
+                continue;
+            }
+            const std::size_t first = next;
+            do
+            {
+                if (!peak || points[next].levelDbfs > peak->levelDbfs) peak = &points[next];
+                ++next;
+            } while (next < points.size() && valid(points[next]));
+
+            auto run = points.subspan(first, next - first);
+            if (run.size() == 1) ImPlot::PlotScatterG("Sweep", getter, &run, 1);
+            else ImPlot::PlotLineG("Sweep", getter, &run, static_cast<int>(run.size()));
+        }
+        if (marker_to_peak && peak)
+        {
+            const double x = peak->frequencyHz / 1e6;
+            const double y = peak->levelDbfs;
+            ImPlot::PlotScatter("Peak", &x, &y, 1);
+            drawPeakLabel(x, x, y, "dBFS");
         }
         ImPlot::EndPlot();
     }

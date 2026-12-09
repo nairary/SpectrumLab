@@ -1,0 +1,303 @@
+#include "SweepEngine.h"
+
+#include "MeasurementFFT.h"
+#include "SweepPlanner.h"
+#include "USRPDevice.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <complex>
+#include <cstdint>
+#include <span>
+#include <stdexcept>
+#include <utility>
+
+namespace
+{
+using Clock = std::chrono::steady_clock;
+using Sample = std::complex<std::int16_t>;
+constexpr std::size_t maxSegmentSamples = 128 * 1024 * 1024 / sizeof(Sample);
+
+double Elapsed(Clock::time_point start)
+{
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+bool Positive(double value)
+{
+    return std::isfinite(value) && value > 0;
+}
+
+void Validate(const SweepConfig& config, const USRPDevice::ReceiverInfo& info)
+{
+    if (!std::isfinite(config.centerHz) || !Positive(config.spanHz) || !Positive(config.rbwHz) ||
+        !Positive(config.captureSeconds) || config.points < SweepConfig::minPoints ||
+        config.points > SweepConfig::maxPoints || !std::isfinite(config.overlap) ||
+        config.overlap < 0 || config.overlap > SweepConfig::maxOverlap)
+        throw std::invalid_argument("Check frequency, span, RBW, time, point count and FFT overlap.");
+
+    if (!std::isfinite(config.gainDb) || config.gainDb < info.gain_db.min ||
+        config.gainDb > info.gain_db.max)
+        throw std::invalid_argument("RX gain is outside the UHD range for this channel.");
+
+    if (!Positive(config.sampleRateHz) ||
+        std::ranges::none_of(info.sample_rates_hz, [&](double rate) {
+            return std::abs(rate - config.sampleRateHz) <= 0.01;
+        }))
+        throw std::invalid_argument("Select a sample rate supported by the active UHD channel.");
+}
+}
+
+SweepEngine::~SweepEngine()
+{
+    StopAndJoin();
+}
+
+bool SweepEngine::Start(USRPDevice& receiver, const SweepConfig& config, bool continuous)
+{
+    if (IsRunning())
+        return false;
+    StopAndJoin();
+    {
+        const std::lock_guard lock(mutex_);
+        result_.reset();
+        progress_ = {"Preparing sweep"};
+    }
+
+    try
+    {
+        Validate(config, receiver.GetReceiverInfo());
+        receiver_ = &receiver;
+        if (receiver.StartSweepRx([this, &receiver, config, continuous](std::stop_token stop) {
+            Run(receiver, config, continuous, stop);
+        }))
+            return true;
+        receiver_ = nullptr;
+        const auto error = receiver.GetRxError();
+        Fail(error.empty() ? "Stop Live Spectrum before starting FFT Sweep." : error);
+    }
+    catch (const std::exception& error)
+    {
+        receiver_ = nullptr;
+        Fail(error.what());
+    }
+    return false;
+}
+
+void SweepEngine::RequestStop()
+{
+    if (receiver_)
+        receiver_->RequestSweepStop();
+}
+
+void SweepEngine::StopAndJoin()
+{
+    if (receiver_)
+        receiver_->StopSweepRx();
+    receiver_ = nullptr;
+}
+
+bool SweepEngine::IsRunning() const
+{
+    return receiver_ && receiver_->IsSweepRxActive();
+}
+
+SweepProgress SweepEngine::Progress() const
+{
+    SweepProgress progress;
+    {
+        const std::lock_guard lock(mutex_);
+        progress = progress_;
+    }
+    if (!receiver_)
+        return progress;
+    if (receiver_->IsSweepRxActive())
+    {
+        if (receiver_->GetRxState() == rx::State::Stopping)
+            progress.status = "Releasing RX";
+    }
+    else
+    {
+        const auto issue = receiver_->GetSweepRxError();
+        if (!issue.empty())
+        {
+            if (progress.failed)
+                progress.status += " | RX: " + issue;
+            else
+                progress.status = issue;
+            progress.failed = true;
+        }
+    }
+    return progress;
+}
+
+std::shared_ptr<const SweepResult> SweepEngine::Result() const
+{
+    const std::lock_guard lock(mutex_);
+    return result_;
+}
+
+void SweepEngine::SetProgress(const SweepProgress& progress)
+{
+    const std::lock_guard lock(mutex_);
+    progress_ = progress;
+}
+
+void SweepEngine::Fail(const std::string& issue)
+{
+    const std::lock_guard lock(mutex_);
+    progress_.status = issue;
+    progress_.failed = true;
+}
+
+void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous, std::stop_token stop)
+{
+    SweepProgress progress{"Preparing sweep"};
+    if (stop.stop_requested())
+    {
+        progress.status = "Sweep stopped";
+        SetProgress(progress);
+        return;
+    }
+    try
+    {
+        auto passStart = Clock::now();
+        auto phaseStart = passStart;
+        const auto info = receiver.ConfigureSweepRx(config.sampleRateHz, config.gainDb);
+        double initialTuneSeconds = Elapsed(phaseStart);
+        if (!stop.stop_requested())
+        {
+            std::vector<SweepFrequencyRange> ranges;
+            ranges.reserve(info.frequency_ranges_mhz.size());
+            for (const auto& range : info.frequency_ranges_mhz)
+                ranges.push_back({range.min * 1e6, range.max * 1e6, range.step * 1e6});
+            const double rate = info.settings.rate_hz;
+            const auto plan = SweepPlanner::Plan(config, rate, info.rf_bandwidth_hz, ranges);
+            phaseStart = Clock::now();
+            MeasurementFFT fft(rate, config.rbwHz, plan.outputStepHz, config.overlap);
+            std::vector<std::size_t> segmentSamples;
+            segmentSamples.reserve(plan.segments.size());
+            std::size_t maxSamples = 0;
+            double elapsedCapture = 0;
+            double allocatedSamples = 0;
+            // Round cumulative boundaries so the pass is accurate to one IQ
+            // sample even when individual segments have fractional durations.
+            for (std::size_t i = 0; i < plan.segments.size(); ++i)
+            {
+                elapsedCapture += plan.segments[i].captureSeconds;
+                const double boundary = i + 1 == plan.segments.size() ? config.captureSeconds : elapsedCapture;
+                const double totalSamples = std::round(boundary * rate);
+                const double samples = totalSamples - allocatedSamples;
+                if (!std::isfinite(samples) || samples > static_cast<double>(maxSegmentSamples))
+                    throw std::invalid_argument("IQ capture exceeds the 128 MiB limit per segment.");
+                if (samples < static_cast<double>(fft.windowLength()))
+                    throw std::invalid_argument("Sweep Time is too short for a full RBW window in each segment.");
+                const auto count = static_cast<std::size_t>(samples);
+                maxSamples = (std::max)(maxSamples, count);
+                segmentSamples.push_back(count);
+                allocatedSamples = totalSamples;
+            }
+            std::vector<Sample> iq(maxSamples);
+            double initialProcessingSeconds = Elapsed(phaseStart);
+            progress.totalSegments = plan.segments.size();
+            progress.actualRateHz = rate;
+
+            do
+            {
+                SweepResult pass;
+                pass.config = config;
+                pass.segmentCount = plan.segments.size();
+                pass.actualRateHz = rate;
+                pass.actualGainDb = info.settings.rx_gain_db;
+                pass.enbwHz = fft.enbw();
+                pass.rbwUndersampled = plan.rbwUndersampled;
+                pass.tuneSeconds = initialTuneSeconds;
+                pass.processingSeconds = initialProcessingSeconds;
+                initialTuneSeconds = initialProcessingSeconds = 0;
+                SpectrumStitcher stitcher(plan);
+                progress.completedSegments = 0;
+
+                for (std::size_t i = 0; i < plan.segments.size(); ++i)
+                {
+                    if (stop.stop_requested())
+                        break;
+                    progress.status = "Tuning receiver";
+                    progress.actualCenterHz = progress.loHz = 0;
+                    SetProgress(progress);
+                    phaseStart = Clock::now();
+                    const auto tuned = receiver.TuneSweepRx(plan.segments[i].centerHz, stop);
+                    pass.tuneSeconds += Elapsed(phaseStart);
+                    if (!tuned || stop.stop_requested())
+                        break;
+                    if (!Positive(tuned->rate_hz) || tuned->rate_hz != rate)
+                        throw std::runtime_error("UHD changed the actual sample rate during the sweep.");
+
+                    progress.actualCenterHz = tuned->center_hz;
+                    progress.loHz = tuned->lo_hz;
+                    progress.actualRateHz = tuned->rate_hz;
+                    progress.status = "Capturing IQ";
+                    SetProgress(progress);
+                    const auto count = segmentSamples[i];
+                    const auto capture = std::span(iq).first(count);
+                    phaseStart = Clock::now();
+                    if (!receiver.CaptureSweepIQ(capture, stop))
+                        break;
+                    pass.captureWallSeconds += Elapsed(phaseStart);
+                    pass.captureSeconds += static_cast<double>(count) / tuned->rate_hz;
+
+                    progress.status = "Processing FFT";
+                    SetProgress(progress);
+                    phaseStart = Clock::now();
+                    const auto spectrum = fft.measure(capture, config.detector, stop);
+                    if (stop.stop_requested())
+                        break;
+                    if (spectrum.fftCount == 0)
+                        throw std::runtime_error("The capture contains no complete FFT windows.");
+                    stitcher.AddSegment(tuned->center_hz, tuned->rate_hz, tuned->rf_bandwidth_hz,
+                                        spectrum.power, tuned->lo_hz);
+                    pass.fftCount += spectrum.fftCount;
+                    pass.processingSeconds += Elapsed(phaseStart);
+                    ++progress.completedSegments;
+                }
+
+                if (stop.stop_requested())
+                    break;
+                if (progress.completedSegments != progress.totalSegments)
+                    throw std::runtime_error("The frequency sweep did not complete.");
+
+                phaseStart = Clock::now();
+                pass.points = stitcher.Points();
+                const auto valid = std::ranges::count_if(pass.points, [](const auto& point) { return point.valid; });
+                const auto missing = pass.points.size() - static_cast<std::size_t>(valid);
+                pass.status = missing == 0 ? "Sweep complete" :
+                    "Sweep complete with " + std::to_string(missing) + " invalid points";
+                pass.processingSeconds += Elapsed(phaseStart);
+                pass.totalSeconds = Elapsed(passStart);
+                progress.status = pass.status;
+                {
+                    const std::lock_guard lock(mutex_);
+                    result_ = std::make_shared<const SweepResult>(std::move(pass));
+                    progress_ = progress;
+                }
+                passStart = Clock::now();
+            } while (continuous && !stop.stop_requested());
+        }
+
+        if (stop.stop_requested())
+        {
+            progress.status = "Sweep stopped";
+            SetProgress(progress);
+        }
+    }
+    catch (const std::exception& error)
+    {
+        if (stop.stop_requested())
+        {
+            progress.status = "Sweep stopped";
+            SetProgress(progress);
+        }
+        else
+            Fail(error.what());
+    }
+}

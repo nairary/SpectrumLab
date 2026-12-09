@@ -73,6 +73,10 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="Source\MeasurementFFT.cpp" />
+    <ClCompile Include="Source\SpectrumStitcher.cpp" />
+    <ClCompile Include="Source\SweepEngine.cpp" />
+    <ClCompile Include="Source\SweepPlanner.cpp" />
     <ClCompile Include="Source\Application.cpp" />
     <ClCompile Include="Source\IqRecording.cpp" />
     <ClCompile Include="Source\PlotFunctions.cpp" />
@@ -90,6 +94,12 @@
     <ClCompile Include="Source\main.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="Source\FFTWPlanning.h" />
+    <ClInclude Include="Source\MeasurementFFT.h" />
+    <ClInclude Include="Source\SpectrumStitcher.h" />
+    <ClInclude Include="Source\SweepConfig.h" />
+    <ClInclude Include="Source\SweepEngine.h" />
+    <ClInclude Include="Source\SweepPlanner.h" />
     <ClInclude Include="Source\Application.h" />
     <ClInclude Include="Source\IqAccumulator.h" />
     <ClInclude Include="Source\IqRecording.h" />

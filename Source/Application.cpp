@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <numeric>
 #include <stdexcept>
 
 namespace {
@@ -41,6 +42,32 @@ const char* spectrumStatus(rx::SpectrumState status)
     case rx::SpectrumState::Failed: return "RX failed";
     }
     return "";
+}
+
+constexpr double hz_per_mhz = 1e6;
+constexpr double ms_per_second = 1000;
+
+const char* detectorName(SweepDetector detector)
+{
+    switch (detector)
+    {
+    case SweepDetector::PositivePeak: return "Positive Peak";
+    case SweepDetector::RMS: return "RMS";
+    case SweepDetector::Average: return "Average";
+    }
+    return "";
+}
+
+bool inputScaled(const char* label, double& value, double scale, const char* format)
+{
+    double displayed = value / scale;
+    if (!ImGui::InputDouble(label, &displayed, 0, 0, format))
+        return false;
+    const double edited = displayed * scale;
+    if (!std::isfinite(edited))
+        return false;
+    value = edited;
+    return true;
 }
 
 }
@@ -78,12 +105,12 @@ Application::Application(int width, int height)
     style.Colors[ImGuiCol_WindowBg].w = 1;
     ImGui_ImplGlfw_InitForOpenGL(window_, true);
     ImGui_ImplOpenGL3_Init("#version 130");
-
 }
 
 Application::~Application()
 {
     if (connection_.joinable()) connection_.join();
+    sweep_.StopAndJoin();
     if (usrp_) usrp_->StopStream();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
@@ -121,6 +148,19 @@ void Application::ShowReceiver()
 {
     if (ImGui::Begin("Receiver"))
     {
+        constexpr const char* modes[] = {"Live Spectrum", "FFT Sweep"};
+        int mode = static_cast<int>(mode_);
+        if (ImGui::Combo("Mode", &mode, modes, IM_ARRAYSIZE(modes)))
+        {
+            mode_ = static_cast<Mode>(mode);
+            if (mode_ == Mode::Sweep)
+            {
+                if (connected_) usrp_->DisableSpectrum();
+            }
+            else
+                sweep_.RequestStop();
+        }
+
         if (!connected_.load())
         {
             const bool connecting = connecting_.load();
@@ -131,6 +171,7 @@ void Application::ShowReceiver()
             ImGui::EndDisabled();
             if (connecting_.load()) ImGui::TextDisabled("Discovering UHD receiver...");
             else if (!connection_error_.empty()) ImGui::TextWrapped("%s", connection_error_.c_str());
+            if (mode_ == Mode::Sweep) ShowSweepControls(nullptr);
         }
         else
         {
@@ -143,7 +184,8 @@ void Application::ShowReceiver()
                 catch (const std::exception& e) { control_error_ = e.what(); }
             };
 
-            ImGui::BeginDisabled(state != rx::State::Idle);
+            const bool sweep_running = sweep_.IsRunning();
+            ImGui::BeginDisabled(state != rx::State::Idle || sweep_running);
             const auto channel = std::to_string(info.settings.channel);
             if (ImGui::BeginCombo("UHD RX channel", channel.c_str()))
             {
@@ -160,7 +202,17 @@ void Application::ShowReceiver()
                 ImGui::EndCombo();
             }
             ImGui::EndDisabled();
-            if (state != rx::State::Idle) ImGui::TextDisabled("Stop monitoring to change the RX channel or antenna");
+            if (mode_ == Mode::Live && (state != rx::State::Idle || sweep_running))
+                ImGui::TextDisabled("Stop RX to change the channel or antenna");
+
+            if (mode_ == Mode::Sweep || sweep_running)
+            {
+                if (!control_error_.empty()) ImGui::TextWrapped("%s", control_error_.c_str());
+                if (mode_ == Mode::Sweep) ShowSweepControls(&info);
+                else ImGui::TextDisabled("Waiting for Sweep to release the receiver");
+                ImGui::End();
+                return;
+            }
 
             const bool can_edit = state == rx::State::Idle || status == rx::SpectrumState::Live;
             ImGui::BeginDisabled(!can_edit);
@@ -251,6 +303,146 @@ void Application::ShowReceiver()
     ImGui::End();
 }
 
+void Application::ShowSweepControls(const USRPDevice::ReceiverInfo* receiver)
+{
+    ImGui::SeparatorText("FFT Sweep");
+    const bool running = sweep_.IsRunning();
+    const auto progress = sweep_.Progress();
+    auto& config = sweep_config_;
+    const bool has_rates = receiver && !receiver->sample_rates_hz.empty();
+    if (receiver && !running)
+    {
+        const auto& gain = receiver->gain_db;
+        config.gainDb = std::isfinite(config.gainDb) ? std::clamp(config.gainDb, gain.min, gain.max) : gain.min;
+        if (has_rates)
+        {
+            const auto& rates = receiver->sample_rates_hz;
+            config.sampleRateHz = *std::min_element(rates.begin(), rates.end(), [&](double lhs, double rhs) {
+                return std::abs(lhs - config.sampleRateHz) < std::abs(rhs - config.sampleRateHz);
+            });
+        }
+    }
+
+    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.48f);
+    ImGui::BeginDisabled(running);
+    inputScaled("Center Frequency (MHz)", config.centerHz, hz_per_mhz, "%.6f");
+    inputScaled("Span (MHz)", config.spanHz, hz_per_mhz, "%.6f");
+    double start = config.centerHz - config.spanHz / 2;
+    double stop = config.centerHz + config.spanHz / 2;
+    const bool start_edited = inputScaled("Start Frequency (MHz)", start, hz_per_mhz, "%.6f");
+    const bool stop_edited = inputScaled("Stop Frequency (MHz)", stop, hz_per_mhz, "%.6f");
+    if (start_edited || stop_edited)
+    {
+        config.centerHz = std::midpoint(start, stop);
+        config.spanHz = stop - start;
+    }
+    inputScaled("RBW (MHz)", config.rbwHz, hz_per_mhz, "%.6f");
+    inputScaled("Sweep Time (ms)", config.captureSeconds, 1 / ms_per_second, "%.3f");
+
+    int points = static_cast<int>(config.points);
+    if (ImGui::InputInt("Sweep Points", &points, 0))
+        config.points = static_cast<std::size_t>(std::clamp(points, static_cast<int>(SweepConfig::minPoints),
+                                                           static_cast<int>(SweepConfig::maxPoints)));
+
+    if (ImGui::BeginCombo("Detector", detectorName(config.detector)))
+    {
+        for (const auto detector : {SweepDetector::PositivePeak, SweepDetector::RMS, SweepDetector::Average})
+            if (ImGui::Selectable(detectorName(detector), config.detector == detector))
+                config.detector = detector;
+        ImGui::EndCombo();
+    }
+    double percent = config.overlap * 100;
+    constexpr double min_percent = 0, max_percent = SweepConfig::maxOverlap * 100;
+    if (ImGui::SliderScalar("FFT Overlap", ImGuiDataType_Double, &percent, &min_percent, &max_percent,
+                            "%.1f%%", ImGuiSliderFlags_AlwaysClamp) && std::isfinite(percent))
+        config.overlap = percent / 100;
+
+    ImGui::BeginDisabled(!receiver);
+    if (receiver)
+    {
+        const auto& gain = receiver->gain_db;
+        ImGui::BeginDisabled(gain.min == gain.max);
+        auto value = config.gainDb;
+        if (ImGui::SliderScalar("RX gain (dB)", ImGuiDataType_Double, &value, &gain.min, &gain.max,
+                                "%.1f", ImGuiSliderFlags_AlwaysClamp) && std::isfinite(value))
+            config.gainDb = std::clamp(value, gain.min, gain.max);
+        ImGui::EndDisabled();
+    }
+    else
+        ImGui::InputDouble("RX gain (dB)", &config.gainDb);
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(!has_rates);
+    char rate_label[32];
+    std::snprintf(rate_label, sizeof(rate_label), "%.6f MS/s", config.sampleRateHz / hz_per_mhz);
+    if (ImGui::BeginCombo("Sample Rate", rate_label))
+    {
+        if (has_rates)
+        {
+            for (std::size_t index = 0; index < receiver->sample_rates_hz.size(); ++index)
+            {
+                const double rate = receiver->sample_rates_hz[index];
+                std::snprintf(rate_label, sizeof(rate_label), "%.6f MS/s", rate / hz_per_mhz);
+                ImGui::PushID(static_cast<int>(index));
+                if (ImGui::Selectable(rate_label, rate == config.sampleRateHz)) config.sampleRateHz = rate;
+                ImGui::PopID();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::PopItemWidth();
+
+    const char* invalid = nullptr;
+    if (!std::isfinite(config.spanHz) || config.spanHz <= 0 || !std::isfinite(start) || !std::isfinite(stop)
+        || start < 0 || stop <= start)
+        invalid = "Set a positive Span with Start Frequency below Stop Frequency.";
+    else if (!std::isfinite(config.rbwHz) || config.rbwHz <= 0)
+        invalid = "Set a positive RBW.";
+    else if (!std::isfinite(config.captureSeconds) || config.captureSeconds <= 0)
+        invalid = "Set a positive Sweep Time.";
+    else if (receiver && (start / hz_per_mhz < receiver->frequency_mhz.min
+                          || stop / hz_per_mhz > receiver->frequency_mhz.max))
+        invalid = "Sweep frequencies exceed the UHD receiver range.";
+
+    const auto state = receiver ? usrp_->GetRxState() : rx::State::Idle;
+    const bool available = receiver && rx::canStart(state);
+    ImGui::BeginDisabled(running || !available || !has_rates || invalid);
+    if (ImGui::Button("Single Sweep")) sweep_.Start(*usrp_, config, false);
+    ImGui::SameLine();
+    if (ImGui::Button("Continuous Sweep")) sweep_.Start(*usrp_, config, true);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!running);
+    if (ImGui::Button("Stop")) sweep_.RequestStop();
+    ImGui::EndDisabled();
+
+    if (invalid) ImGui::TextWrapped("%s", invalid);
+    else if (!receiver) ImGui::TextDisabled("Connect the receiver to start a Sweep");
+    else if (!has_rates) ImGui::TextWrapped("UHD reported no supported RX sample rates.");
+    else if (!available && !running) ImGui::TextDisabled("Waiting for Live Spectrum to release RX");
+    else if (config.spanHz / static_cast<double>(config.points - 1) > config.rbwHz / 2)
+        ImGui::TextWrapped("The output grid is coarser than half the RBW. Narrow peaks may be undersampled.");
+
+    if (running || progress.totalSegments != 0)
+    {
+        char segments[48];
+        std::snprintf(segments, sizeof(segments), "%zu / %zu segments",
+                      progress.completedSegments, progress.totalSegments);
+        const float fraction = progress.totalSegments > 0
+            ? static_cast<float>(progress.completedSegments) / static_cast<float>(progress.totalSegments) : 0.0f;
+        ImGui::ProgressBar(fraction, ImVec2(-1, 0), segments);
+    }
+    if (!progress.status.empty()) ImGui::TextWrapped("%s", progress.status.c_str());
+    if (running && progress.actualCenterHz > 0)
+    {
+        ImGui::Text("Actual tuned center %.6f MHz", progress.actualCenterHz / hz_per_mhz);
+        if (progress.loHz > 0) ImGui::Text("Actual SDR LO %.6f MHz", progress.loHz / hz_per_mhz);
+        ImGui::Text("Actual sample rate %.3f MS/s", progress.actualRateHz / hz_per_mhz);
+    }
+}
+
 void Application::ShowSpectrum()
 {
     const bool fresh_frame = connected_ && spectrum_.refresh([&](auto& bins, auto& settings) {
@@ -292,6 +484,41 @@ void Application::ShowSpectrum()
     ImGui::End();
 }
 
+void Application::ShowSweepSpectrum()
+{
+    if (ImGui::Begin("Spectrum"))
+    {
+        const auto result = sweep_.Result();
+        if (!result)
+        {
+            ImGui::TextDisabled("Start an FFT Sweep to display the measured trace");
+        }
+        else
+        {
+            if (sweep_.IsRunning() || sweep_.Progress().failed)
+                ImGui::TextDisabled("Last completed Sweep");
+            const auto& config = result->config;
+            ImGui::TextWrapped("Center %.6f MHz | Span %.6f MHz | RBW %.6f MHz | Sweep Time %.3f ms",
+                               config.centerHz / hz_per_mhz, config.spanHz / hz_per_mhz,
+                               config.rbwHz / hz_per_mhz, config.captureSeconds * ms_per_second);
+            ImGui::TextWrapped("%s | %zu points | %zu segments | %zu FFTs", detectorName(config.detector),
+                               result->points.size(), result->segmentCount, result->fftCount);
+            ImGui::TextWrapped("Capture %.3f ms IQ (%.3f ms elapsed) | Tuning %.3f ms | DSP %.3f ms | Total %.3f ms",
+                               result->captureSeconds * ms_per_second, result->captureWallSeconds * ms_per_second,
+                               result->tuneSeconds * ms_per_second, result->processingSeconds * ms_per_second,
+                               result->totalSeconds * ms_per_second);
+            ImGui::TextWrapped("Actual RX %.3f MS/s | Gain %.1f dB | ENBW %.6f MHz",
+                               result->actualRateHz / hz_per_mhz, result->actualGainDb, result->enbwHz / hz_per_mhz);
+            if (std::ranges::any_of(result->points, [](const auto& point) { return !point.valid; }))
+                ImGui::TextWrapped("%s", result->status.c_str());
+            ImGui::Checkbox("Peak marker", &sweep_marker_);
+            ImGui::SameLine();
+            SweepPlot(*result, sweep_marker_);
+        }
+    }
+    ImGui::End();
+}
+
 void Application::Run()
 {
     while (!glfwWindowShouldClose(window_))
@@ -307,7 +534,8 @@ void Application::Run()
         ImGui::NewFrame();
         showWorkspace();
         ShowReceiver();
-        ShowSpectrum();
+        if (mode_ == Mode::Sweep) ShowSweepSpectrum();
+        else ShowSpectrum();
         ImGui::Render();
 
         int width, height;

@@ -16,7 +16,7 @@ public:
     {
         if (mode_ != Mode::Idle)
             throw std::logic_error("Previous UHD command has not finished");
-        mode_ = Mode::Continuous;
+        mode_ = Mode::Streaming;
     }
 
     template<class Stop, class Drain>
@@ -34,7 +34,7 @@ public:
     }
 
 private:
-    enum class Mode { Idle, Continuous, Draining };
+    enum class Mode { Idle, Streaming, Draining };
     Mode mode_ = Mode::Idle;
 };
 
