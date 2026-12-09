@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IqRecording.h"
+#include "SweepDiagnostics.h"
 #include "ReaTimeFFT.h"
 #include "RxLifecycle.h"
 #include "RxStream.h"
@@ -56,9 +57,11 @@ public:
     bool IsSweepRxActive() const { return lifecycle_.active(rx::Mode::Sweep); }
     std::string GetSweepRxError() const { return lifecycle_.error(rx::Mode::Sweep); }
     ReceiverInfo ConfigureSweepRx(double rate_hz, double gain_db);
-    std::optional<SweepTune> TuneSweepRx(double center_hz, std::stop_token stop);
+    std::optional<SweepTune> TuneSweepRx(double center_hz, std::stop_token stop,
+                                        SweepSegmentDiagnostics* stats = nullptr);
     // Returns false if cancelled. A failed or partial burst throws and must not be used.
-    bool CaptureSweepIQ(std::span<std::complex<int16_t>> destination, std::stop_token stop);
+    bool CaptureSweepIQ(std::span<std::complex<int16_t>> destination, std::stop_token stop,
+                        SweepCaptureSettings settings = {}, SweepSegmentDiagnostics* stats = nullptr);
 
     ReceiverInfo GetReceiverInfo() const;
     std::vector<double> GetAvailableSamplingRates() const; // MS/s
@@ -82,7 +85,9 @@ private:
     void ApplySettings(const rx::Settings& settings);
     void PublishInfo(ReceiverInfo info);
     void CreateStream();
-    void CloseStream();
+    void CloseStream(SweepCaptureSettings settings = {}, SweepSegmentDiagnostics* stats = nullptr);
+    void ReceiveSweepBurst(std::span<std::complex<int16_t>> destination, std::stop_token stop,
+                           SweepCaptureSettings settings, SweepSegmentDiagnostics& stats);
     void ReopenDevice(const rx::Settings* desired = nullptr);
     void RepairTransport(rx::Repair repair);
     void StartContinuous();

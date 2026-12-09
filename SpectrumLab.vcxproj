@@ -98,6 +98,7 @@
     <ClInclude Include="Source\MeasurementFFT.h" />
     <ClInclude Include="Source\SpectrumStitcher.h" />
     <ClInclude Include="Source\SweepConfig.h" />
+    <ClInclude Include="Source\SweepDiagnostics.h" />
     <ClInclude Include="Source\SweepEngine.h" />
     <ClInclude Include="Source\SweepPlanner.h" />
     <ClInclude Include="Source\Application.h" />

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "SpectrumStitcher.h"
-#include "SweepConfig.h"
+#include "SweepDiagnostics.h"
 
 #include <memory>
 #include <mutex>
@@ -40,6 +40,13 @@ struct SweepResult
     std::string status;
 };
 
+struct SweepDiagnosticsSnapshot
+{
+    std::shared_ptr<const SweepTimingDiagnostics> latest, first;
+    std::deque<double> successfulWallMs;
+    std::uint64_t successfulPasses = 0;
+};
+
 // Session control and polling are called on the controller thread. The receiver
 // must outlive the session; StopAndJoin detaches it before disconnect/replacement.
 class SweepEngine
@@ -52,15 +59,19 @@ public:
     void StopAndJoin();
     bool IsRunning() const;
     SweepProgress Progress() const;
+    SweepDiagnosticsSnapshot Diagnostics() const;
     std::shared_ptr<const SweepResult> Result() const;
 
 private:
     void Run(USRPDevice& receiver, SweepConfig config, bool continuous, std::stop_token stop);
+    void RecordPass(SweepTimingDiagnostics report, bool successful,
+                    std::shared_ptr<const SweepResult> result, const SweepProgress& progress);
     void SetProgress(const SweepProgress& progress);
     void Fail(const std::string& issue);
 
     USRPDevice* receiver_ = nullptr;
     mutable std::mutex mutex_;
     SweepProgress progress_;
+    SweepDiagnosticsSnapshot diagnostics_;
     std::shared_ptr<const SweepResult> result_;
 };

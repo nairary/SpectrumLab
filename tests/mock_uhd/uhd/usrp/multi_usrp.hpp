@@ -35,7 +35,7 @@ struct stream_cmd_t
 
 struct rx_metadata_t
 {
-    enum code { ERROR_CODE_NONE, ERROR_CODE_TIMEOUT, ERROR_CODE_OVERFLOW, ERROR_CODE_BROKEN_CHAIN };
+    enum code { ERROR_CODE_NONE, ERROR_CODE_TIMEOUT, ERROR_CODE_OVERFLOW, ERROR_CODE_BROKEN_CHAIN, ERROR_CODE_LATE_COMMAND };
     code error_code = ERROR_CODE_NONE;
     bool out_of_sequence = false, end_of_burst = false, has_time_spec = false;
     time_spec_t time_spec;

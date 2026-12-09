@@ -10,6 +10,9 @@
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <sstream>
+#include <iomanip>
+#include <type_traits>
 #include <stdexcept>
 
 namespace {
@@ -391,6 +394,13 @@ void Application::ShowSweepControls(const USRPDevice::ReceiverInfo* receiver)
         ImGui::EndCombo();
     }
     ImGui::EndDisabled();
+    if (ImGui::TreeNode("Advanced capture settings"))
+    {
+        ImGui::SliderInt("Timed Start Lead (ms)", &config.capture.leadMs, 2, 50, "%d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderInt("Drain Timeout (ms)", &config.capture.drainMs, 1, 20, "%d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderInt("Required Quiet Reads", &config.capture.quietReads, 1, 8, "%d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::TreePop();
+    }
     ImGui::EndDisabled();
     ImGui::PopItemWidth();
 
@@ -484,10 +494,130 @@ void Application::ShowSpectrum()
     ImGui::End();
 }
 
+namespace
+{
+template<class Fields>
+void diagnosticsTable(const char* label, const Fields& fields, const SweepTimingDiagnostics& report,
+                      const SweepSegmentDiagnostics& sum, std::ostream* copy)
+{
+    const float height = copy ? 0 : ImGui::GetFrameHeightWithSpacing() *
+        static_cast<float>((std::min)(report.segments.size() + 3, std::size_t{9}));
+    const bool visible = !copy && ImGui::BeginTable(label, 1 + std::size(fields),
+        ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX |
+        ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY, ImVec2(0, height));
+    if (!copy && !visible) return;
+    if (copy) *copy << label << "\nSegment";
+    else
+    {
+        ImGui::TableSetupScrollFreeze(1, 1);
+        ImGui::TableSetupColumn("Segment");
+    }
+    for (const auto& field : fields)
+    {
+        if (copy) *copy << '\t' << field.name;
+        else ImGui::TableSetupColumn(field.name);
+    }
+    if (copy) *copy << '\n';
+    else ImGui::TableHeadersRow();
+
+    for (size_t i = 0; i <= report.segments.size(); ++i)
+    {
+        const bool total = i == report.segments.size();
+        const auto& segment = total ? sum : report.segments[i];
+        const auto row = total ? "Sum" : std::to_string(i + 1);
+        if (copy) *copy << row;
+        else
+        {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(row.c_str());
+        }
+        for (const auto& field : fields)
+        {
+            const auto value = segment.*field.member;
+            if (copy) *copy << '\t' << value;
+            else if (ImGui::TableNextColumn())
+            {
+                if constexpr (std::is_floating_point_v<decltype(value)>) ImGui::Text("%.3f", value);
+                else ImGui::Text("%llu", static_cast<unsigned long long>(value));
+            }
+        }
+        if (copy) *copy << '\n';
+    }
+    if (!copy) ImGui::EndTable();
+}
+
+void showSweepDiagnostics(const SweepEngine& sweep)
+{
+    if (!ImGui::CollapsingHeader("Sweep diagnostics")) return;
+    const auto history = sweep.Diagnostics();
+    if (!history.latest)
+    {
+        ImGui::TextDisabled("Waiting for the first pass");
+        return;
+    }
+    static bool showFirst = false;
+    ImGui::Checkbox("Inspect first pass since launch", &showFirst);
+    const auto& report = *(showFirst ? history.first : history.latest);
+    const auto& config = report.config;
+    const auto sum = report.totals();
+    const auto stats = sweepWallStats(history.successfulWallMs);
+    std::ostringstream details;
+    details << std::fixed << std::setprecision(3)
+            << (showFirst ? "First pass" : "Latest pass") << " | " << report.status
+            << "\nSweep center " << config.centerHz / 1e6 << " MHz | Span " << config.spanHz / 1e6
+            << " MHz | RBW " << config.rbwHz / 1e6 << " MHz | Requested rate " << config.sampleRateHz / 1e6
+            << " MS/s | " << config.points << " points | Gain " << config.gainDb << " dB | "
+            << detectorName(config.detector) << " | Overlap " << config.overlap * 100 << "%"
+            << "\nRequested IQ time " << config.captureSeconds * 1000 << " ms | FFT count " << report.fftCount
+            << " | START lead " << config.capture.leadMs << " ms | Drain timeout " << config.capture.drainMs
+            << " ms | Quiet reads " << config.capture.quietReads
+            << "\nWall " << report.total << " ms | Setup " << report.setup << " ms | Finalize " << report.finalize
+            << " ms | Unexplained residual " << report.residual() << " ms";
+    double acceptedMs = 0;
+    for (std::size_t i = 0; i < report.segments.size(); ++i)
+    {
+        const auto& seg = report.segments[i];
+        details << "\nSegment " << i + 1;
+        if (seg.rateHz > 0)
+        {
+            const double dwell = seg.accepted * 1000.0 / seg.rateHz;
+            acceptedMs += dwell;
+            details << " | Tuned " << seg.centerHz / 1e6 << " MHz | LO " << seg.loHz / 1e6
+                    << " MHz | Fs " << seg.rateHz / 1e6 << " MS/s | Accepted IQ " << dwell << " ms";
+        }
+        else details << " | No tune readback";
+    }
+    details << "\nCapture elapsed " << sum.capture << " ms | Accepted IQ " << acceptedMs
+            << " ms | Capture overhead " << sum.capture - acceptedMs << " ms";
+    details << "\nSuccessful passes since launch: " << history.successfulPasses
+            << " (rolling statistics, n=" << history.successfulWallMs.size() << ")";
+    if (!history.successfulWallMs.empty())
+        details << " | Wall ms: min " << stats.minimum << ", mean " << stats.mean << ", median " << stats.median
+                << ", P95 " << stats.p95 << ", max " << stats.maximum;
+    details << "\nFirst pass since launch: " << history.first->total << " ms | " << history.first->status;
+    ImGui::TextWrapped("%s", details.str().c_str());
+    ImGui::TextWrapped("Times in ms. Drain recv, all recv, capture elapsed and IQ arrival intervals overlap other timings. "
+                       "Arrival intervals require a corresponding received or accepted IQ block.");
+    if (ImGui::Button("Copy diagnostics report"))
+    {
+        details << '\n';
+        diagnosticsTable("Timing (ms; final six columns nested)", sweepTimes, report, sum, &details);
+        diagnosticsTable("IQ counters", sweepCounts, report, sum, &details);
+        ImGui::SetClipboardText(details.str().c_str());
+    }
+    ImGui::TextUnformatted("Timing (ms)");
+    diagnosticsTable("Timing (ms)", sweepTimes, report, sum, nullptr);
+    ImGui::TextUnformatted("IQ counters");
+    diagnosticsTable("IQ counters", sweepCounts, report, sum, nullptr);
+}
+}
+
 void Application::ShowSweepSpectrum()
 {
     if (ImGui::Begin("Spectrum"))
     {
+        showSweepDiagnostics(sweep_);
         const auto result = sweep_.Result();
         if (!result)
         {

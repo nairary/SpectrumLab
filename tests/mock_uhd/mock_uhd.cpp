@@ -19,6 +19,7 @@ std::string rx_metadata_t::strerror() const
     case ERROR_CODE_NONE: return "NONE";
     case ERROR_CODE_TIMEOUT: return "TIMEOUT";
     case ERROR_CODE_OVERFLOW: return out_of_sequence ? "OUT_OF_SEQUENCE" : "OVERFLOW";
+    case ERROR_CODE_LATE_COMMAND: return "LATE_COMMAND";
     default: return "BROKEN_CHAIN";
     }
 }
@@ -121,6 +122,7 @@ void rx_streamer::issue_stream_cmd(const stream_cmd_t& cmd)
         if (cmd.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE)
         {
             CHECK(cmd.num_samps > 0);
+            radio.last_lead_ms = std::lround(1000 * (cmd.time_spec.get_real_secs() - (radio.clock - 1)));
             ++radio.sweep_starts;
         }
         else
@@ -134,12 +136,13 @@ void rx_streamer::issue_stream_cmd(const stream_cmd_t& cmd)
     cmd_ = cmd;
 }
 
-size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double)
+size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double timeout_seconds)
 {
     CHECK(owner_ == std::this_thread::get_id());
     const auto timeout = [&]() -> size_t { md.error_code = rx_metadata_t::ERROR_CODE_TIMEOUT; return 0; };
     if (cmd_.stream_mode == stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS)
     {
+        radio.last_drain_ms = std::lround(1000 * timeout_seconds);
         if (residual_ > 0 && radio.fail_drain.exchange(false))
         {
             md.error_code = rx_metadata_t::ERROR_CODE_BROKEN_CHAIN;
@@ -156,6 +159,11 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double)
     const bool finite = cmd_.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE;
     if (finite && offset_ == cmd_.num_samps) return timeout();
     const auto fault = finite && !stale ? radio.sweep_fault.load() : SweepFault::None;
+    if (fault == SweepFault::Late)
+    {
+        md.error_code = rx_metadata_t::ERROR_CODE_LATE_COMMAND;
+        return 0;
+    }
     if (fault == SweepFault::Timeout) return timeout();
     if (fault == SweepFault::Overflow || fault == SweepFault::Sequence)
     {

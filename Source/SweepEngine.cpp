@@ -31,6 +31,8 @@ bool Positive(double value)
 
 void Validate(const SweepConfig& config, const USRPDevice::ReceiverInfo& info)
 {
+    if (!config.capture.valid())
+        throw std::invalid_argument("Timed Start Lead must be 2-50 ms, Drain Timeout 1-20 ms and Required Quiet Reads 1-8.");
     if (!std::isfinite(config.centerHz) || !Positive(config.spanHz) || !Positive(config.rbwHz) ||
         !Positive(config.captureSeconds) || config.points < SweepConfig::minPoints ||
         config.points > SweepConfig::maxPoints || !std::isfinite(config.overlap) ||
@@ -138,6 +140,29 @@ std::shared_ptr<const SweepResult> SweepEngine::Result() const
     return result_;
 }
 
+SweepDiagnosticsSnapshot SweepEngine::Diagnostics() const
+{
+    const std::lock_guard lock(mutex_);
+    return diagnostics_;
+}
+
+void SweepEngine::RecordPass(SweepTimingDiagnostics report, bool successful,
+                             std::shared_ptr<const SweepResult> result, const SweepProgress& progress)
+{
+    auto snapshot = std::make_shared<const SweepTimingDiagnostics>(std::move(report));
+    const std::lock_guard lock(mutex_);
+    diagnostics_.latest = snapshot;
+    if (!diagnostics_.first) diagnostics_.first = snapshot;
+    if (successful)
+    {
+        ++diagnostics_.successfulPasses;
+        if (diagnostics_.successfulWallMs.size() == 100) diagnostics_.successfulWallMs.pop_front();
+        diagnostics_.successfulWallMs.push_back(snapshot->total);
+    }
+    if (result) result_ = std::move(result);
+    progress_ = progress;
+}
+
 void SweepEngine::SetProgress(const SweepProgress& progress)
 {
     const std::lock_guard lock(mutex_);
@@ -154,15 +179,14 @@ void SweepEngine::Fail(const std::string& issue)
 void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous, std::stop_token stop)
 {
     SweepProgress progress{"Preparing sweep"};
-    if (stop.stop_requested())
-    {
-        progress.status = "Sweep stopped";
-        SetProgress(progress);
-        return;
-    }
+    auto passStart = Clock::now();
+    SweepTimingDiagnostics report;
+    report.config = config;
+    SweepTimer setup(&report.setup);
+    bool pending = true;
     try
     {
-        auto passStart = Clock::now();
+        if (stop.stop_requested()) throw std::runtime_error("Sweep stopped");
         auto phaseStart = passStart;
         const auto info = receiver.ConfigureSweepRx(config.sampleRateHz, config.gainDb);
         double initialTuneSeconds = Elapsed(phaseStart);
@@ -203,8 +227,10 @@ void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous,
             progress.totalSegments = plan.segments.size();
             progress.actualRateHz = rate;
 
+            setup.finish();
             do
             {
+                pending = true;
                 SweepResult pass;
                 pass.config = config;
                 pass.segmentCount = plan.segments.size();
@@ -226,7 +252,9 @@ void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous,
                     progress.actualCenterHz = progress.loHz = 0;
                     SetProgress(progress);
                     phaseStart = Clock::now();
-                    const auto tuned = receiver.TuneSweepRx(plan.segments[i].centerHz, stop);
+                    auto& segment = report.segments.emplace_back();
+                    segment.requested = segmentSamples[i];
+                    const auto tuned = receiver.TuneSweepRx(plan.segments[i].centerHz, stop, &segment);
                     pass.tuneSeconds += Elapsed(phaseStart);
                     if (!tuned || stop.stop_requested())
                         break;
@@ -241,7 +269,7 @@ void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous,
                     const auto count = segmentSamples[i];
                     const auto capture = std::span(iq).first(count);
                     phaseStart = Clock::now();
-                    if (!receiver.CaptureSweepIQ(capture, stop))
+                    if (!receiver.CaptureSweepIQ(capture, stop, config.capture, &segment))
                         break;
                     pass.captureWallSeconds += Elapsed(phaseStart);
                     pass.captureSeconds += static_cast<double>(count) / tuned->rate_hz;
@@ -249,13 +277,18 @@ void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous,
                     progress.status = "Processing FFT";
                     SetProgress(progress);
                     phaseStart = Clock::now();
+                    SweepTimer dsp(&segment.dsp);
                     const auto spectrum = fft.measure(capture, config.detector, stop);
+                    dsp.finish();
+                    report.fftCount += spectrum.fftCount;
                     if (stop.stop_requested())
                         break;
                     if (spectrum.fftCount == 0)
                         throw std::runtime_error("The capture contains no complete FFT windows.");
+                    SweepTimer stitching(&segment.stitch);
                     stitcher.AddSegment(tuned->center_hz, tuned->rate_hz, tuned->rf_bandwidth_hz,
                                         spectrum.power, tuned->lo_hz);
+                    stitching.finish();
                     pass.fftCount += spectrum.fftCount;
                     pass.processingSeconds += Elapsed(phaseStart);
                     ++progress.completedSegments;
@@ -273,31 +306,32 @@ void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous,
                 pass.status = missing == 0 ? "Sweep complete" :
                     "Sweep complete with " + std::to_string(missing) + " invalid points";
                 pass.processingSeconds += Elapsed(phaseStart);
+                report.finalize = Elapsed(phaseStart) * 1000;
                 pass.totalSeconds = Elapsed(passStart);
+                report.total = pass.totalSeconds * 1000;
+                report.status = pass.status;
                 progress.status = pass.status;
-                {
-                    const std::lock_guard lock(mutex_);
-                    result_ = std::make_shared<const SweepResult>(std::move(pass));
-                    progress_ = progress;
-                }
+                RecordPass(std::move(report), missing == 0, std::make_shared<const SweepResult>(std::move(pass)), progress);
+                pending = false;
+                report = {};
+                report.config = config;
                 passStart = Clock::now();
             } while (continuous && !stop.stop_requested());
         }
-
-        if (stop.stop_requested())
-        {
-            progress.status = "Sweep stopped";
-            SetProgress(progress);
-        }
+        if (stop.stop_requested()) progress.status = "Sweep stopped";
     }
     catch (const std::exception& error)
     {
-        if (stop.stop_requested())
-        {
-            progress.status = "Sweep stopped";
-            SetProgress(progress);
-        }
-        else
-            Fail(error.what());
+        progress.failed = !stop.stop_requested();
+        progress.status = progress.failed ? error.what() : "Sweep stopped";
     }
+    if (pending)
+    {
+        setup.finish();
+        report.total = sweepMs(passStart);
+        report.status = progress.status;
+        RecordPass(std::move(report), false, {}, progress);
+    }
+    else if (stop.stop_requested())
+        SetProgress(progress);
 }
