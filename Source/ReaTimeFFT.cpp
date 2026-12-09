@@ -1,11 +1,14 @@
 #include "ReaTimeFFT.h"
 
+#include "FFTWPlanning.h"
+
 #include <stdexcept>
 
 RealTimeFFT::RealTimeFFT(size_t fftSize)
     : m_fftSize(fftSize), m_window(fftSize), m_magnitudes(fftSize)
 {
     generateHannWindow();
+    std::unique_lock lock(fftwPlanningMutex());
     m_inputBuffer = fftwf_alloc_complex(m_fftSize);
     m_outputBuffer = fftwf_alloc_complex(m_fftSize);
     if (m_inputBuffer && m_outputBuffer)
@@ -21,6 +24,7 @@ RealTimeFFT::RealTimeFFT(size_t fftSize)
 
 RealTimeFFT::~RealTimeFFT()
 {
+    std::unique_lock lock(fftwPlanningMutex());
     if (m_plan) {
         fftwf_destroy_plan(m_plan);
     }
@@ -42,7 +46,10 @@ void RealTimeFFT::processBlock(const std::complex<int16_t>* inputBlock, size_t c
         m_inputBuffer[i][0] = realNorm * m_window[i]; // Real
         m_inputBuffer[i][1] = imagNorm * m_window[i]; // Imag
     }
-    fftwf_execute(m_plan);
+    {
+        std::shared_lock lock(fftwPlanningMutex());
+        fftwf_execute(m_plan);
+    }
 
     size_t halfSize = m_fftSize / 2;
     for (size_t i = 0; i < m_fftSize; ++i) {

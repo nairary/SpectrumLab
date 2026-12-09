@@ -1,0 +1,27 @@
+#pragma once
+
+#include "../../Source/RxDiagnostics.h"
+
+#include <array>
+#include <atomic>
+
+namespace mock_uhd {
+
+enum class SweepFault { None, Timeout, Overflow, Sequence, Gap, Untimed, EarlyEnd, Unlocked };
+
+struct Radio
+{
+    std::atomic_int devices = 0, opens = 0, starts = 0, streams = 0;
+    std::atomic_int active_channel = 0, starve_starts = 0, clock = 1;
+    std::atomic_bool overlap = false, fatal = false, lo_sensor = true;
+    std::atomic_bool fail_drain = false;
+    std::atomic_int rate_100msps_readback = 100'000'000;
+    std::atomic<SweepFault> sweep_fault = SweepFault::None;
+    std::atomic_int sweep_starts = 0;
+    std::atomic_size_t sweep_samples = 0;
+    std::array<rx::Settings, 2> settings;
+};
+
+extern Radio radio;
+
+}

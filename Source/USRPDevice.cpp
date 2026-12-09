@@ -11,6 +11,13 @@ namespace {
 
 using namespace std::chrono_literals;
 
+bool validRate(double rate) { return std::isfinite(rate) && rate > 0; }
+
+bool sameRate(double a, double b)
+{
+    return std::abs(a - b) <= (std::max)(1e-3, a * 1e-9);
+}
+
 USRPDevice::ControlRange controlRange(auto query, double scale, USRPDevice::ControlRange fallback,
                                     bool use_ubx_limits)
 {
@@ -25,13 +32,91 @@ USRPDevice::ControlRange controlRange(auto query, double scale, USRPDevice::Cont
             max = (std::min)(max, fallback.max);
         }
         if (std::isfinite(min) && std::isfinite(max) && min <= max)
-            return {min, max};
+            return {min, max, range.step() * scale};
     }
     catch (const std::exception&)
     {
         // Range metadata is optional. Tuning and readback use the existing UHD path.
     }
     return fallback;
+}
+
+std::vector<USRPDevice::ControlRange> frontendRanges(uhd::usrp::multi_usrp& device, size_t channel, bool ubx)
+{
+    std::vector<USRPDevice::ControlRange> result;
+    try
+    {
+        for (const auto& range : device.get_fe_rx_freq_range(channel))
+        {
+            double min = range.start(), max = range.stop();
+            const double step = range.step();
+            if (ubx)
+            {
+                min = (std::max)(min, 10e6);
+                max = (std::min)(max, 6e9);
+                if (step > 0 && min > range.start())
+                    min = range.start() + std::ceil((min - range.start()) / step) * step;
+            }
+            if (std::isfinite(min) && std::isfinite(max) && std::isfinite(step) && min <= max && step >= 0)
+                result.push_back({min / 1e6, max / 1e6, step / 1e6});
+        }
+    }
+    catch (const std::exception&) {} // Sweep refuses to plan without UHD frequency bounds.
+    return result;
+}
+
+std::vector<double> availableRates(uhd::usrp::multi_usrp& device, size_t channel, double current, double clock)
+{
+    std::vector<double> rates;
+    try
+    {
+        for (const auto& range : device.get_rx_rates(channel))
+        {
+            const double first = range.start(), last = range.stop(), step = range.step();
+            if (!validRate(first) || !validRate(last) || first > last || !std::isfinite(step) || step < 0)
+                continue;
+            rates.push_back(first);
+            if (step == 0)
+            {
+                // A zero-step range is continuous (or a single discrete rate).
+                for (const int decimation : {1024, 200, 60, 40, 20, 10, 5, 4, 3, 2, 1})
+                {
+                    const double candidate = clock / decimation;
+                    if (candidate > first && candidate < last)
+                        rates.push_back(candidate);
+                }
+                rates.push_back(last);
+            }
+            else
+            {
+                // UHD X310 enumerates rates. Bound the menu size if another
+                // radio reports a large stepped range.
+                const double steps = std::floor((last - first) / step + 1e-9);
+                const double stride = (std::max)(1.0, std::ceil(steps / 1024));
+                for (double i = stride; i < steps; i += stride)
+                    rates.push_back(first + i * step);
+                rates.push_back(first + steps * step);
+            }
+        }
+    }
+    catch (const std::exception&) {} // The current UHD readback remains a confirmed rate.
+    if (validRate(current))
+        rates.push_back(current);
+    std::sort(rates.begin(), rates.end());
+    rates.erase(std::unique(rates.begin(), rates.end(), sameRate), rates.end());
+    return rates;
+}
+
+double frontendBandwidth(uhd::usrp::multi_usrp& device, size_t channel, const std::string& subdevice)
+{
+    try
+    {
+        const double bandwidth = device.get_rx_bandwidth(channel);
+        if (validRate(bandwidth))
+            return subdevice.find("UBX") == std::string::npos ? bandwidth : (std::min)(bandwidth, 160e6);
+    }
+    catch (const std::exception&) {} // Sweep needs a usable bandwidth readback.
+    return 0;
 }
 
 void issueRxCommand(uhd::rx_streamer& stream, const uhd::stream_cmd_t& command, const char* name,
@@ -140,12 +225,16 @@ USRPDevice::ReceiverInfo USRPDevice::ReadReceiverInfo(size_t channel)
              usrp_device_->get_rx_gain(channel), channel, usrp_device_->get_rx_antenna(channel)},
             usrp_device_->get_rx_num_channels(), usrp_device_->get_rx_antennas(channel),
             metadata.get("mboard_id", "USRP"), metadata.get("mboard_serial", ""),
-            metadata.get("rx_subdev_name", ""), usrp_device_->get_master_clock_rate()};
+            metadata.get("rx_subdev_name", ""), usrp_device_->get_master_clock_rate(),
+            {10, 6000}, {0, 31.5}, {}, {}, 0};
     const bool ubx = info.subdevice.find("UBX") != std::string::npos;
     info.frequency_mhz = controlRange([&] { return usrp_device_->get_rx_freq_range(channel); },
                                       1e-6, info.frequency_mhz, ubx);
     info.gain_db = controlRange([&] { return usrp_device_->get_rx_gain_range(channel); },
                                 1, info.gain_db, ubx);
+    info.frequency_ranges_mhz = frontendRanges(*usrp_device_, channel, ubx);
+    info.sample_rates_hz = availableRates(*usrp_device_, channel, info.settings.rate_hz, info.master_clock_hz);
+    info.rf_bandwidth_hz = frontendBandwidth(*usrp_device_, channel, info.subdevice);
     return info;
 }
 
@@ -162,9 +251,9 @@ void USRPDevice::ApplySettings(const rx::Settings& settings)
     PublishInfo(ReadReceiverInfo(channel));
 }
 
-void USRPDevice::OpenDevice()
+void USRPDevice::OpenDevice(const rx::Settings* desired)
 {
-    const auto requested = GetReceiverInfo().settings;
+    const auto requested = desired ? *desired : GetReceiverInfo().settings;
     usrp_device_ = uhd::usrp::multi_usrp::make(device_address_);
     ApplySettings(requested);
     const auto info = GetReceiverInfo();
@@ -208,7 +297,7 @@ void USRPDevice::CloseStream()
     std::osyncstream(std::clog) << "[RX] Released RX streamer gen " << streamer_generation_ << '\n';
 }
 
-void USRPDevice::ReopenDevice()
+void USRPDevice::ReopenDevice(const rx::Settings* desired)
 {
     reopen_required_ = true;
     try { CloseStream(); }
@@ -220,7 +309,7 @@ void USRPDevice::ReopenDevice()
     commands_ = {};
     continuous_start_.reset();
     usrp_device_.reset();
-    OpenDevice();
+    OpenDevice(desired);
 }
 
 void USRPDevice::RepairTransport(rx::Repair repair)
@@ -306,6 +395,160 @@ void USRPDevice::StopStream()
     lifecycle_.stopAndJoin();
 }
 
+bool USRPDevice::StartSweepRx(rx::Lifecycle::Work work)
+{
+    return lifecycle_.start([this, work = std::move(work)](std::stop_token stop) {
+        {
+            std::lock_guard lock(rx_control_mutex_);
+            manual_controls_ = false;
+            sweep_owner_ = std::this_thread::get_id();
+        }
+        sweep_restore_ = GetReceiverInfo().settings;
+        work(stop);
+    }, [this] { QuiesceRx(); }, rx::Mode::Sweep);
+}
+
+void USRPDevice::CheckSweepOwner()
+{
+    std::lock_guard lock(rx_control_mutex_);
+    if (sweep_owner_ != std::this_thread::get_id())
+        throw std::logic_error("Sweep controls require the active RX owner");
+}
+
+USRPDevice::ReceiverInfo USRPDevice::ConfigureSweepRx(double rate_hz, double gain_db)
+{
+    CheckSweepOwner();
+    if (!validRate(rate_hz) || !std::isfinite(gain_db))
+        throw std::invalid_argument("Invalid Sweep RX gain or sampling rate");
+    if (reopen_required_ || !usrp_device_)
+        ReopenDevice(&*sweep_restore_);
+    const auto before = GetReceiverInfo();
+    const auto rate = std::ranges::find_if(before.sample_rates_hz,
+        [rate_hz](double candidate) { return sameRate(candidate, rate_hz); });
+    if (rate == before.sample_rates_hz.end() || gain_db < before.gain_db.min || gain_db > before.gain_db.max)
+        throw std::invalid_argument("Sweep RX gain or sampling rate is outside supported UHD settings");
+    CloseStream();
+    sweep_tuned_ = false;
+    const auto channel = before.settings.channel;
+    usrp_device_->set_rx_rate(*rate, channel);
+    usrp_device_->set_rx_gain(gain_db, channel);
+    auto info = ReadReceiverInfo(channel);
+    if (!validRate(info.settings.rate_hz) || !std::isfinite(info.settings.rx_gain_db))
+        throw std::runtime_error("Invalid Sweep RX rate or gain reported by UHD");
+    PublishInfo(info);
+    return info;
+}
+
+std::optional<USRPDevice::SweepTune> USRPDevice::TuneSweepRx(double center_hz, std::stop_token stop)
+{
+    CheckSweepOwner();
+    sweep_tuned_ = false;
+    if (stop.stop_requested()) return std::nullopt;
+    if (!validRate(center_hz))
+        throw std::invalid_argument("Invalid Sweep tuning frequency");
+
+    CloseStream();
+    auto info = GetReceiverInfo();
+    const auto channel = info.settings.channel;
+    const double center_mhz = center_hz / 1e6;
+    if (!std::ranges::any_of(info.frequency_ranges_mhz, [center_mhz](ControlRange range) {
+        return center_mhz >= range.min && center_mhz <= range.max;
+    }))
+        throw std::invalid_argument("Sweep tune is outside the UHD frontend range");
+
+    const auto tuned = usrp_device_->set_rx_freq(center_hz, channel);
+    info.settings.frequency_hz = usrp_device_->get_rx_freq(channel);
+    info.settings.rate_hz = usrp_device_->get_rx_rate(channel);
+    info.rf_bandwidth_hz = frontendBandwidth(*usrp_device_, channel, info.subdevice);
+    const SweepTune result{info.settings.frequency_hz, tuned.actual_rf_freq, info.settings.rate_hz,
+                           info.rf_bandwidth_hz};
+    PublishInfo(std::move(info));
+    if (!validRate(result.center_hz) || !validRate(result.lo_hz) || !validRate(result.rate_hz) ||
+        !validRate(result.rf_bandwidth_hz))
+        throw std::runtime_error("Invalid Sweep tuning or bandwidth readback from UHD");
+
+    const auto sensors = usrp_device_->get_rx_sensor_names(channel);
+    const bool has_lo_sensor = std::ranges::find(sensors, "lo_locked") != sensors.end();
+    if (has_lo_sensor)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 250ms;
+        while (!stop.stop_requested() && !usrp_device_->get_rx_sensor("lo_locked", channel).to_bool())
+        {
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("UHD lo_locked did not assert within 250 ms");
+            std::this_thread::sleep_for(5ms);
+        }
+    }
+    // Allow RF transients to settle. If there is no sensor use a conservative
+    // fixed wait, followed by the device-timed lead in CaptureSweepIQ.
+    const auto settle = std::chrono::steady_clock::now() + (has_lo_sensor ? 5ms : 25ms);
+    while (!stop.stop_requested() && std::chrono::steady_clock::now() < settle)
+        std::this_thread::sleep_for(1ms);
+    if (stop.stop_requested()) return std::nullopt;
+    sweep_tuned_ = true;
+    return result;
+}
+
+bool USRPDevice::CaptureSweepIQ(std::span<std::complex<int16_t>> destination, std::stop_token stop)
+{
+    CheckSweepOwner();
+    if (stop.stop_requested()) return false;
+    if (!sweep_tuned_ || destination.empty())
+        throw std::logic_error("A Sweep capture needs a settled tune and a nonempty IQ buffer");
+    sweep_tuned_ = false;
+    const double rate = GetReceiverInfo().settings.rate_hz;
+    CreateStream();
+
+    // Discard residual packets and metadata before scheduling a new timed burst.
+    drainUhd(*rx_stream_, buffer_);
+    if (stop.stop_requested()) return false;
+    uhd::stream_cmd_t command(uhd::stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE);
+    command.num_samps = destination.size();
+    command.stream_now = false;
+    const auto start_tick = (usrp_device_->get_time_now() + uhd::time_spec_t(0.05)).to_ticks(rate);
+    command.time_spec = uhd::time_spec_t::from_ticks(start_tick, rate);
+    commands_.begin();
+    issueRxCommand(*rx_stream_, command, "SWEEP_NUM_SAMPS_AND_DONE", streamer_generation_);
+
+    size_t accepted = 0;
+    rx::Continuity continuity;
+    rx::Integrity integrity;
+    const auto fresh_deadline = std::chrono::steady_clock::now() + 750ms;
+    const auto block_limit = static_cast<size_t>(std::clamp(rate * 0.02, 1.0, 64.0 * 1024));
+    while (accepted < destination.size())
+    {
+        if (stop.stop_requested()) return false;
+        auto output = destination.subspan(accepted, (std::min)(destination.size() - accepted, block_limit));
+        uhd::rx_metadata_t metadata;
+        auto read = readUhd(*rx_stream_, output, accepted ? 0.05 : 0.1, metadata);
+        if (stop.stop_requested()) return false;
+        if (read.error != rx::Error::None || read.out_of_sequence)
+            throw std::runtime_error("UHD Sweep IQ rejected: " + read.detail);
+        if (!read.count || !metadata.has_time_spec || read.count > output.size())
+            throw std::runtime_error("UHD Sweep IQ rejected: missing samples or timestamp");
+        read.first_sample = metadata.time_spec.to_ticks(rate);
+        if (!accepted)
+        {
+            if (!rx::admitFirstBlock(read, output, start_tick))
+            {
+                if (std::chrono::steady_clock::now() >= fresh_deadline)
+                    throw std::runtime_error("UHD Sweep IQ rejected: stale IQ after timed start");
+                continue;
+            }
+            // Account for rounding between the radio clock and the IQ rate.
+            if (*read.first_sample > start_tick + 1)
+                throw std::runtime_error("UHD Sweep IQ rejected: missing samples at timed start");
+        }
+        if (continuity.observe(read, output.size(), integrity))
+            throw std::runtime_error("UHD Sweep IQ rejected: data discontinuity");
+        accepted += read.count;
+        if (read.end_of_burst && accepted != destination.size())
+            throw std::runtime_error("UHD Sweep IQ rejected: incomplete burst");
+    }
+    CloseStream();
+    return !stop.stop_requested();
+}
+
 rx::Statistics USRPDevice::GetRxStatistics() const
 {
     std::lock_guard lock(stats_mutex_);
@@ -324,11 +567,35 @@ bool USRPDevice::TakeSpectrumFrame(std::vector<float>& output, rx::Settings& set
 
 void USRPDevice::QuiesceRx()
 {
-    AllowManualControls(false);
+    {
+        std::lock_guard lock(rx_control_mutex_);
+        manual_controls_ = false;
+        sweep_owner_ = {};
+    }
+    sweep_tuned_ = false;
     recording_.finish("RX stopped or reconfigured");
     try
     {
-        if (cleanup_failed_) ReopenDevice();
+        if (sweep_restore_)
+        {
+            try
+            {
+                if (cleanup_failed_ || reopen_required_)
+                    ReopenDevice(&*sweep_restore_);
+                else
+                {
+                    CloseStream();
+                    ApplySettings(*sweep_restore_);
+                }
+            }
+            catch (const std::exception& e)
+            {
+                std::osyncstream(std::clog) << "[RX] Could not restore Live settings: " << e.what() << '\n';
+                ReopenDevice(&*sweep_restore_);
+            }
+            sweep_restore_.reset();
+        }
+        else if (cleanup_failed_) ReopenDevice();
         else CloseStream();
         cleanup_failed_ = false;
         AllowManualControls(!reopen_required_ && usrp_device_ != nullptr);

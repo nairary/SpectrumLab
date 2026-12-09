@@ -18,9 +18,13 @@ if(SPECTRUMLAB_BUILD_APP)
         Source/main.cpp
         Source/Application.cpp
         Source/IqRecording.cpp
+        Source/MeasurementFFT.cpp
         Source/PlotFunctions.cpp
         Source/ReaTimeFFT.cpp
         Source/SignalMeasurement.cpp
+        Source/SpectrumStitcher.cpp
+        Source/SweepEngine.cpp
+        Source/SweepPlanner.cpp
         Source/USRPDevice.cpp
         Source/ext/imgui/imgui.cpp
         Source/ext/imgui/imgui_draw.cpp

@@ -1,0 +1,22 @@
+#pragma once
+
+#include <cstddef>
+
+enum class SweepDetector { PositivePeak, RMS, Average };
+
+struct SweepConfig
+{
+    static constexpr std::size_t minPoints = 2;
+    static constexpr std::size_t maxPoints = 100001;
+    static constexpr double maxOverlap = 0.95;
+
+    double centerHz = 1e9;
+    double spanHz = 100e6;
+    double rbwHz = 1e6;
+    double captureSeconds = 0.1;
+    std::size_t points = 1001;
+    SweepDetector detector = SweepDetector::PositivePeak;
+    double overlap = 0.5;
+    double gainDb = 0;
+    double sampleRateHz = 100e6;
+};

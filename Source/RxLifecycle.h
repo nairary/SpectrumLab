@@ -6,12 +6,14 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 
 namespace rx {
 
-enum class State { Idle, SpectrumReceiving, Stopping, Faulted };
+enum class State { Idle, SpectrumReceiving, SweepReceiving, Stopping, Faulted };
+enum class Mode { Spectrum, Sweep };
 
 inline const char* name(State state)
 {
@@ -19,6 +21,7 @@ inline const char* name(State state)
     {
     case State::Idle: return "Idle";
     case State::SpectrumReceiving: return "Spectrum";
+    case State::SweepReceiving: return "FFT Sweep";
     case State::Stopping: return "Stopping";
     case State::Faulted: return "Faulted";
     }
@@ -43,13 +46,13 @@ public:
 
     State state() const { return state_.load(); }
     SpectrumState spectrum() const { return spectrum_state_.load(); }
-    std::string error() const
+    std::string error(std::optional<Mode> mode = {}) const
     {
         std::lock_guard lock(mutex_);
-        return error_;
+        return !mode || mode_ == *mode ? error_ : std::string{};
     }
 
-    bool start(Work work, Quiesce quiesce)
+    bool start(Work work, Quiesce quiesce, Mode mode = Mode::Spectrum)
     {
         std::lock_guard thread_lock(thread_mutex_);
         std::lock_guard lock(mutex_);
@@ -59,6 +62,7 @@ public:
         // The worker has released mutex_ and published its terminal state.
         if (thread_.joinable())
             thread_.join();
+        mode_ = mode;
         wanted_ = true;
         enter();
         try
@@ -73,18 +77,27 @@ public:
             error_ = e.what();
             state_ = previous;
             wanted_ = false;
-            spectrum_state_ = SpectrumState::Failed;
+            spectrum_state_ = mode_ == Mode::Spectrum ? SpectrumState::Failed : SpectrumState::Off;
             return false;
         }
     }
 
-    void requestStop()
+    bool active(Mode mode) const
     {
         std::lock_guard lock(mutex_);
+        return mode_ == mode && !canStart(state());
+    }
+
+    bool requestStop(std::optional<Mode> mode = {})
+    {
+        std::lock_guard lock(mutex_);
+        if (mode && mode_ != *mode)
+            return false;
         wanted_ = false;
         spectrum_state_ = SpectrumState::Off;
         if (!canStart(state()))
             cancelActive();
+        return true;
     }
 
     // Keep monitoring enabled while replanning FFTW or reconfiguring RF.
@@ -116,11 +129,10 @@ public:
         }
     }
 
-    void stopAndJoin()
+    void stopAndJoin(std::optional<Mode> mode = {})
     {
         std::lock_guard thread_lock(thread_mutex_);
-        requestStop();
-        if (thread_.joinable())
+        if (requestStop(mode) && thread_.joinable())
             thread_.join();
     }
 
@@ -135,8 +147,8 @@ private:
     {
         stop_ = std::stop_source{};
         error_.clear();
-        spectrum_state_ = SpectrumState::WaitingForFrame;
-        state_ = State::SpectrumReceiving;
+        spectrum_state_ = mode_ == Mode::Spectrum ? SpectrumState::WaitingForFrame : SpectrumState::Off;
+        state_ = mode_ == Mode::Spectrum ? State::SpectrumReceiving : State::SweepReceiving;
     }
 
     void run(const Work& work, const Quiesce& quiesce, bool retry_cleanup)
@@ -180,7 +192,8 @@ private:
 
             std::lock_guard lock(mutex_);
             const auto completed = prepared && !hardware_fault ? State::Idle : State::Faulted;
-            std::osyncstream(std::clog) << "[RX] Spectrum session finished | " << name(completed)
+            std::osyncstream(std::clog) << "[RX] " << (mode_ == Mode::Spectrum ? "Spectrum" : "FFT Sweep")
+                << " session finished | " << name(completed)
                 << (issue.empty() ? "" : " | ") << issue << '\n';
             if (completed == State::Idle && wanted_ && stop.stop_requested() && issue.empty())
             {
@@ -190,7 +203,7 @@ private:
             else
             {
                 error_ = std::move(issue);
-                spectrum_state_ = wanted_ ? SpectrumState::Failed : SpectrumState::Off;
+                spectrum_state_ = wanted_ && mode_ == Mode::Spectrum ? SpectrumState::Failed : SpectrumState::Off;
                 wanted_ = false;
                 state_ = completed;
                 return;
@@ -201,6 +214,7 @@ private:
     std::atomic<State> state_{State::Idle};
     std::atomic<SpectrumState> spectrum_state_{SpectrumState::Off};
     mutable std::mutex mutex_;
+    Mode mode_ = Mode::Spectrum;
     bool wanted_ = false;
     std::stop_source stop_;
     std::string error_;

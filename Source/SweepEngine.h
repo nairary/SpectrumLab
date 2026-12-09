@@ -1,0 +1,66 @@
+#pragma once
+
+#include "SpectrumStitcher.h"
+#include "SweepConfig.h"
+
+#include <memory>
+#include <mutex>
+#include <stop_token>
+#include <string>
+#include <vector>
+
+class USRPDevice;
+
+struct SweepProgress
+{
+    std::string status = "Ready";
+    bool failed = false;
+    std::size_t completedSegments = 0;
+    std::size_t totalSegments = 0;
+    double actualCenterHz = 0;
+    double loHz = 0;
+    double actualRateHz = 0;
+};
+
+struct SweepResult
+{
+    SweepConfig config;
+    std::vector<SweepPoint> points;
+    std::size_t segmentCount = 0;
+    std::size_t fftCount = 0;
+    double captureSeconds = 0;
+    double captureWallSeconds = 0;
+    double tuneSeconds = 0;
+    double processingSeconds = 0;
+    double totalSeconds = 0;
+    double actualRateHz = 0;
+    double actualGainDb = 0;
+    double enbwHz = 0;
+    bool rbwUndersampled = false;
+    std::string status;
+};
+
+// Session control and polling are called on the controller thread. The receiver
+// must outlive the session; StopAndJoin detaches it before disconnect/replacement.
+class SweepEngine
+{
+public:
+    ~SweepEngine();
+
+    bool Start(USRPDevice& receiver, const SweepConfig& config, bool continuous);
+    void RequestStop();
+    void StopAndJoin();
+    bool IsRunning() const;
+    SweepProgress Progress() const;
+    std::shared_ptr<const SweepResult> Result() const;
+
+private:
+    void Run(USRPDevice& receiver, SweepConfig config, bool continuous, std::stop_token stop);
+    void SetProgress(const SweepProgress& progress);
+    void Fail(const std::string& issue);
+
+    USRPDevice* receiver_ = nullptr;
+    mutable std::mutex mutex_;
+    SweepProgress progress_;
+    std::shared_ptr<const SweepResult> result_;
+};

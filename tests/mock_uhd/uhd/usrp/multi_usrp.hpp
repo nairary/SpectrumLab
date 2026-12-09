@@ -1,6 +1,6 @@
 #pragma once
 
-// The subset of UHD used by USRPDevice. Only rx_device_tests includes this path.
+// The subset of UHD used by the offline device and sweep tests.
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -25,10 +25,11 @@ private:
 
 struct stream_cmd_t
 {
-    enum stream_mode_t { STREAM_MODE_START_CONTINUOUS, STREAM_MODE_STOP_CONTINUOUS };
+    enum stream_mode_t { STREAM_MODE_START_CONTINUOUS, STREAM_MODE_STOP_CONTINUOUS, STREAM_MODE_NUM_SAMPS_AND_DONE };
     explicit stream_cmd_t(stream_mode_t mode) : stream_mode(mode) {}
     stream_mode_t stream_mode;
     bool stream_now = true;
+    uint64_t num_samps = 0;
     time_spec_t time_spec;
 };
 
@@ -73,8 +74,25 @@ private:
 struct range_t
 {
     double first, last;
+    double increment = 0;
     double start() const { return first; }
     double stop() const { return last; }
+    double step() const { return increment; }
+};
+
+struct meta_range_t : std::vector<range_t>
+{
+    using std::vector<range_t>::vector;
+    double start() const { return front().start(); }
+    double stop() const { return back().stop(); }
+    double step() const { return front().step(); }
+};
+
+struct tune_result_t { double actual_rf_freq; };
+struct sensor_value_t
+{
+    bool value;
+    bool to_bool() const { return value; }
 };
 
 namespace usrp {
@@ -85,14 +103,19 @@ public:
     static sptr make(const device_addr_t& address);
     ~multi_usrp();
     device_addr_t get_usrp_rx_info(size_t channel = 0) const;
-    void set_rx_freq(double hz, size_t channel);
+    tune_result_t set_rx_freq(double hz, size_t channel);
     void set_rx_rate(double hz, size_t channel);
     void set_rx_gain(double db, size_t channel);
     double get_rx_freq(size_t channel) const;
     double get_rx_rate(size_t channel) const;
     double get_rx_gain(size_t channel) const;
-    range_t get_rx_freq_range(size_t channel) const;
+    meta_range_t get_rx_freq_range(size_t channel) const;
+    meta_range_t get_fe_rx_freq_range(size_t channel) const { return get_rx_freq_range(channel); }
+    meta_range_t get_rx_rates(size_t channel) const;
     range_t get_rx_gain_range(size_t channel) const;
+    double get_rx_bandwidth(size_t channel) const;
+    std::vector<std::string> get_rx_sensor_names(size_t channel) const;
+    sensor_value_t get_rx_sensor(const std::string& name, size_t channel) const;
     size_t get_rx_num_channels() const { return 2; }
     std::string get_rx_antenna(size_t channel) const;
     std::vector<std::string> get_rx_antennas(size_t) const { return {"RX2", "TX/RX"}; }
