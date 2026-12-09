@@ -66,7 +66,7 @@ void TestDiagnostics(USRPDevice& receiver, SweepConfig config)
         const auto snapshot = engine.Diagnostics();
         const auto report = snapshot.latest;
         CHECK(engine.Result() && report && report->segments.size() == 2);
-        CHECK(snapshot.successfulWallMs.size() == static_cast<size_t>(i + 1));
+        CHECK(snapshot.successfulWallMs.size() == 1);
         CHECK(snapshot.first->config.capture.leadMs == 50);
         CHECK(radio.last_lead_ms == leads[i] && radio.last_drain_ms == drains[i]);
         CHECK(report->total == engine.Result()->totalSeconds * 1000 && report->fftCount == engine.Result()->fftCount);
@@ -91,7 +91,7 @@ void TestDiagnostics(USRPDevice& receiver, SweepConfig config)
         CHECK(engine.Start(receiver, config, false));
         waitFor([&] { return !engine.IsRunning(); });
         const auto snapshot = engine.Diagnostics();
-        CHECK(!engine.Result() && engine.Progress().failed && snapshot.successfulWallMs.size() == 5);
+        CHECK(!engine.Result() && engine.Progress().failed && snapshot.successfulWallMs.size() == 1 && snapshot.lastSuccess);
         CHECK(snapshot.latest->segments.size() == 1 && snapshot.latest->fftCount == 0);
         const auto& segment = snapshot.latest->segments.front();
         CHECK(segment.drains == 2 && segment.accepted < segment.requested && segment.stale == 4096);
@@ -103,6 +103,45 @@ void TestDiagnostics(USRPDevice& receiver, SweepConfig config)
         CHECK(segment.eob == (fault == mock_uhd::SweepFault::EarlyEnd) && segment.finalEob == 0);
     }
     radio.sweep_fault = mock_uhd::SweepFault::None;
+    for (bool reuse : {false, true})
+        for (bool immediate : {false, true})
+        {
+            config.capture.reuse = reuse;
+            config.capture.immediate = immediate;
+            config.capture.highResolution = true;
+            CHECK(engine.Start(receiver, config, false));
+            waitFor([&] { return !engine.IsRunning(); });
+            CHECK(engine.Result());
+            const auto report = engine.Diagnostics().latest;
+            const auto counts = report->totals();
+            CHECK(counts.accepted == 200001 && counts.fast == (reuse ? 2 : 0));
+            CHECK(counts.reuses == (reuse ? 1 : 0) && counts.immediate == (immediate ? 2 : 0));
+            CHECK(counts.timed + counts.immediate == 2 && (!immediate || counts.hwClock == 0));
+            CHECK(report->sleepProbeMs > 0 && report->timerStatus != "Off");
+        }
+    const auto successful = engine.Diagnostics().lastSuccess;
+    for (auto fault : {mock_uhd::SweepFault::NoSob, mock_uhd::SweepFault::NoEob,
+                       mock_uhd::SweepFault::ReplayedBurst, mock_uhd::SweepFault::Gap})
+    {
+        radio.sweep_fault = fault;
+        CHECK(engine.Start(receiver, config, false));
+        waitFor([&] { return !engine.IsRunning(); });
+        const auto snapshot = engine.Diagnostics();
+        CHECK(engine.Progress().failed && !engine.Result() && snapshot.lastSuccess == successful);
+        CHECK(snapshot.latest->totals().recovery == 1 && snapshot.latest->totals().cleanup == 1);
+    }
+    radio.sweep_fault = mock_uhd::SweepFault::None;
+    config.captureSeconds = 0.1;
+    const auto starts = radio.sweep_starts.load();
+    CHECK(engine.Start(receiver, config, true));
+    waitFor([&] { return radio.sweep_starts > starts; });
+    engine.RequestStop();
+    waitFor([&] { return !engine.IsRunning(); });
+    CHECK(!engine.Result() && engine.Diagnostics().lastSuccess == successful);
+    CHECK(engine.Diagnostics().latest->totals().cleanup == 1);
+    CHECK(receiver.StartStream());
+    waitFor([&] { return receiver.GetSpectrumState() == rx::SpectrumState::Live; });
+    receiver.StopStream();
     config.capture.quietReads = 0;
     CHECK(!engine.Start(receiver, config, false));
     config.capture = {};
@@ -110,7 +149,7 @@ void TestDiagnostics(USRPDevice& receiver, SweepConfig config)
     config.points = 21;
     config.captureSeconds = 0.00005;
     CHECK(engine.Start(receiver, config, true));
-    waitFor([&] { return engine.Diagnostics().successfulPasses >= 106 || !engine.IsRunning(); });
+    waitFor([&] { return engine.Diagnostics().successfulWallMs.size() == 100 || !engine.IsRunning(); });
     engine.StopAndJoin();
     const auto history = engine.Diagnostics();
     CHECK(history.successfulPasses >= 106 && history.successfulWallMs.size() == 100);
@@ -140,13 +179,13 @@ void TestStopDuringProcessing(USRPDevice& receiver, SweepEngine& sweep, SweepCon
     config.points = 15001;
     config.captureSeconds = 0.01;
     const auto before = mock_uhd::radio.sweep_starts.load();
-    const auto completed = sweep.Diagnostics().successfulWallMs.size();
+    const auto completed = sweep.Diagnostics().successfulPasses;
     CHECK(sweep.Start(receiver, config, false));
     waitFor([&] { return sweep.Progress().status == "Processing FFT"; });
     sweep.RequestStop();
     waitFor([&] { return !sweep.IsRunning(); });
     CHECK(sweep.Progress().status == "Sweep stopped");
-    CHECK(sweep.Diagnostics().latest->status == "Sweep stopped" && sweep.Diagnostics().successfulWallMs.size() == completed);
+    CHECK(sweep.Diagnostics().latest->status == "Sweep stopped" && sweep.Diagnostics().successfulPasses == completed);
     CHECK(mock_uhd::radio.sweep_starts == before + 1 && !sweep.Result());
     CHECK(receiver.GetReceiverInfo().settings == live);
 }

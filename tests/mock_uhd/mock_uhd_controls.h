@@ -7,7 +7,7 @@
 
 namespace mock_uhd {
 
-enum class SweepFault { None, Timeout, Overflow, Sequence, Gap, Untimed, EarlyEnd, Late, Unlocked };
+enum class SweepFault { None, Timeout, Overflow, Sequence, Gap, Untimed, EarlyEnd, NoSob, NoEob, ReplayedBurst, Late, Unlocked };
 
 struct Radio
 {

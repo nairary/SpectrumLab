@@ -314,6 +314,7 @@ void USRPDevice::CreateStream()
 
 void USRPDevice::CloseStream(SweepCaptureSettings settings, SweepSegmentDiagnostics* stats)
 {
+    reusable_burst_complete_ = false;
     if (!rx_stream_) return;
     finishCommands(commands_, *rx_stream_, buffer_, streamer_generation_, settings, stats);
     SweepTimer timer(stats ? &stats->destroy : nullptr);
@@ -454,6 +455,7 @@ USRPDevice::ReceiverInfo USRPDevice::ConfigureSweepRx(double rate_hz, double gai
     if (rate == before.sample_rates_hz.end() || gain_db < before.gain_db.min || gain_db > before.gain_db.max)
         throw std::invalid_argument("Sweep RX gain or sampling rate is outside supported UHD settings");
     CloseStream();
+    previous_last_tick_.reset();
     sweep_tuned_ = false;
     const auto channel = before.settings.channel;
     usrp_device_->set_rx_rate(*rate, channel);
@@ -474,7 +476,7 @@ std::optional<USRPDevice::SweepTune> USRPDevice::TuneSweepRx(double center_hz, s
     if (!validRate(center_hz))
         throw std::invalid_argument("Invalid Sweep tuning frequency");
 
-    CloseStream();
+    if (!reusable_burst_complete_) CloseStream();
     auto info = GetReceiverInfo();
     const auto channel = info.settings.channel;
     const double center_mhz = center_hz / 1e6;
@@ -521,7 +523,12 @@ std::optional<USRPDevice::SweepTune> USRPDevice::TuneSweepRx(double center_hz, s
     SweepTimer settleTime(stats ? &stats->settle : nullptr);
     const auto settle = std::chrono::steady_clock::now() + (has_lo_sensor ? 5ms : 25ms);
     while (!stop.stop_requested() && std::chrono::steady_clock::now() < settle)
+    {
+        SweepTimer sleep(stats ? &stats->sleepMs : nullptr);
         std::this_thread::sleep_for(1ms);
+        sleep.finish();
+        if (stats) ++stats->sleeps;
+    }
     if (stop.stop_requested()) return std::nullopt;
     sweep_tuned_ = true;
     return result;
@@ -534,6 +541,8 @@ bool USRPDevice::CaptureSweepIQ(std::span<std::complex<int16_t>> destination, st
     if (!settings.valid()) throw std::invalid_argument("Invalid sweep capture settings");
     SweepSegmentDiagnostics local;
     auto& stats = diagnostics ? *diagnostics : local;
+    if (stats.reads || stats.accepted || stats.finalEob || stats.capture)
+        throw std::logic_error("Each burst requires a fresh segment diagnostics record");
     SweepTimer capture(&stats.capture);
     stats.requested = destination.size();
     if (stop.stop_requested()) return false;
@@ -543,15 +552,33 @@ bool USRPDevice::CaptureSweepIQ(std::span<std::complex<int16_t>> destination, st
     std::exception_ptr failure;
     try
     {
-        SweepTimer create(&stats.create);
-        CreateStream();
-        create.finish();
-        ReceiveSweepBurst(destination, stop, settings, stats);
+        const bool reused = settings.reuse && reusable_burst_complete_;
+        if (reused)
+            ++stats.reuses;
+        else
+        {
+            CloseStream();
+            SweepTimer create(&stats.create);
+            CreateStream();
+        }
+        reusable_burst_complete_ = false;
+        ReceiveSweepBurst(destination, stop, settings, reused, stats);
     }
     catch (...) { failure = std::current_exception(); }
 
     // Keep cleanup on the RX owner, including partial bursts and pending START.
     // If quiescence cannot be proved, lifecycle recovery reopens the device.
+    const bool confirmed = !failure && !stop.stop_requested() && stats.finalEob && stats.accepted == destination.size();
+    if (confirmed && settings.reuse && !stats.drainOverflow && !stats.drainSequence && !stats.late)
+    {
+        commands_.completeFiniteBurst();
+        reusable_burst_complete_ = true;
+        ++stats.fast;
+        stats.allRecv = stats.recv + stats.drainRecv;
+        return true;
+    }
+    if (rx_stream_) ++stats.cleanup;
+    if (!confirmed) ++stats.recovery;
     try { CloseStream(settings, &stats); }
     catch (...)
     {
@@ -564,21 +591,30 @@ bool USRPDevice::CaptureSweepIQ(std::span<std::complex<int16_t>> destination, st
 }
 
 void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination, std::stop_token stop,
-                                  SweepCaptureSettings settings, SweepSegmentDiagnostics& stats)
+                                  SweepCaptureSettings settings, bool reused, SweepSegmentDiagnostics& stats)
 {
     const double rate = GetReceiverInfo().settings.rate_hz;
-    SweepTimer preDrain(&stats.preDrain);
-    drainUhd(*rx_stream_, buffer_, settings, &stats);
-    preDrain.finish();
+    if (!reused)
+    {
+        SweepTimer preDrain(&stats.preDrain);
+        drainUhd(*rx_stream_, buffer_, settings, &stats);
+    }
     if (stop.stop_requested()) return;
     uhd::stream_cmd_t command(uhd::stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE);
     command.num_samps = destination.size();
-    command.stream_now = false;
-    SweepTimer hwClock(&stats.hwClock);
-    const auto now = usrp_device_->get_time_now();
-    hwClock.finish();
-    const auto start_tick = (now + uhd::time_spec_t(settings.leadMs / 1000.0)).to_ticks(rate);
-    command.time_spec = uhd::time_spec_t::from_ticks(start_tick, rate);
+    command.stream_now = settings.immediate;
+    int64_t start_tick = 0;
+    if (settings.immediate)
+        ++stats.immediate;
+    else
+    {
+        ++stats.timed;
+        SweepTimer hwClock(&stats.hwClock);
+        const auto now = usrp_device_->get_time_now();
+        hwClock.finish();
+        start_tick = (now + uhd::time_spec_t(settings.leadMs / 1000.0)).to_ticks(rate);
+        command.time_spec = uhd::time_spec_t::from_ticks(start_tick, rate);
+    }
     commands_.begin();
     issueRxCommand(*rx_stream_, command, "SWEEP_NUM_SAMPS_AND_DONE", streamer_generation_, &stats.start);
     const auto issued = SweepClock::now();
@@ -610,7 +646,13 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
         if (!read.count || !metadata.has_time_spec || read.count > output.size())
             throw std::runtime_error("UHD Sweep IQ rejected: missing samples or timestamp");
         read.first_sample = metadata.time_spec.to_ticks(rate);
-        if (!stats.accepted)
+        if (settings.immediate)
+        {
+            if (metadata.start_of_burst != (stats.accepted == 0) ||
+                (!stats.accepted && previous_last_tick_ && *read.first_sample <= *previous_last_tick_))
+                throw std::runtime_error("Immediate burst: missing fresh timestamped start or unexpected SOB");
+        }
+        else if (!stats.accepted)
         {
             const auto before = read.count;
             const bool fresh = rx::admitFirstBlock(read, output, start_tick);
@@ -643,9 +685,14 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
         {
             if (stats.accepted != destination.size())
                 throw std::runtime_error("UHD Sweep IQ rejected: incomplete burst");
+            if (*read.first_sample > (std::numeric_limits<int64_t>::max)() - static_cast<int64_t>(read.count - 1))
+                throw std::runtime_error("Invalid final IQ timestamp");
+            previous_last_tick_ = *read.first_sample + static_cast<int64_t>(read.count - 1);
             stats.finalEob = 1;
         }
     }
+    if ((settings.immediate || settings.reuse) && !stats.finalEob)
+        throw std::runtime_error("Finite burst: missing final EOB");
 }
 
 rx::Statistics USRPDevice::GetRxStatistics() const

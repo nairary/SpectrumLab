@@ -13,8 +13,40 @@
 #include <stdexcept>
 #include <utility>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <mmsystem.h>
+#endif
+
 namespace
 {
+class SessionTimerPeriod
+{
+public:
+    explicit SessionTimerPeriod(bool requested)
+    {
+        if (!requested) return;
+#ifdef _WIN32
+        active_ = timeBeginPeriod(1) == TIMERR_NOERROR;
+        status = active_ ? "Granted" : "Request failed";
+#else
+        status = "Unavailable on this OS";
+#endif
+    }
+    ~SessionTimerPeriod()
+    {
+#ifdef _WIN32
+        if (active_) timeEndPeriod(1);
+#endif
+    }
+    SessionTimerPeriod(const SessionTimerPeriod&) = delete;
+    const char* status = "Off";
+private:
+#ifdef _WIN32
+    bool active_ = false;
+#endif
+};
+
 using Clock = std::chrono::steady_clock;
 using Sample = std::complex<std::int16_t>;
 constexpr std::size_t maxSegmentSamples = 128 * 1024 * 1024 / sizeof(Sample);
@@ -149,12 +181,23 @@ SweepDiagnosticsSnapshot SweepEngine::Diagnostics() const
 void SweepEngine::RecordPass(SweepTimingDiagnostics report, bool successful,
                              std::shared_ptr<const SweepResult> result, const SweepProgress& progress)
 {
+    std::uint64_t sleeps = 0;
+    double sleepMs = 0;
+    for (const auto& segment : report.segments)
+    {
+        sleeps += segment.sleeps;
+        sleepMs += segment.sleepMs;
+    }
+    if (sleeps) report.sleepProbeMs = sleepMs / sleeps;
     auto snapshot = std::make_shared<const SweepTimingDiagnostics>(std::move(report));
     const std::lock_guard lock(mutex_);
+    if (diagnostics_.latest && diagnostics_.latest->config != snapshot->config)
+        diagnostics_.successfulWallMs.clear();
     diagnostics_.latest = snapshot;
     if (!diagnostics_.first) diagnostics_.first = snapshot;
     if (successful)
     {
+        diagnostics_.lastSuccess = snapshot;
         ++diagnostics_.successfulPasses;
         if (diagnostics_.successfulWallMs.size() == 100) diagnostics_.successfulWallMs.pop_front();
         diagnostics_.successfulWallMs.push_back(snapshot->total);
@@ -183,11 +226,13 @@ void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous,
     SweepTimingDiagnostics report;
     report.config = config;
     SweepTimer setup(&report.setup);
+    SessionTimerPeriod timer(config.capture.highResolution);
+    report.timerStatus = timer.status;
     bool pending = true;
     try
     {
         if (stop.stop_requested()) throw std::runtime_error("Sweep stopped");
-        auto phaseStart = passStart;
+        auto phaseStart = Clock::now();
         const auto info = receiver.ConfigureSweepRx(config.sampleRateHz, config.gainDb);
         double initialTuneSeconds = Elapsed(phaseStart);
         if (!stop.stop_requested())
@@ -314,6 +359,7 @@ void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous,
                 RecordPass(std::move(report), missing == 0, std::make_shared<const SweepResult>(std::move(pass)), progress);
                 pending = false;
                 report = {};
+                report.timerStatus = timer.status;
                 report.config = config;
                 passStart = Clock::now();
             } while (continuous && !stop.stop_requested());

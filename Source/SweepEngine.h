@@ -42,7 +42,7 @@ struct SweepResult
 
 struct SweepDiagnosticsSnapshot
 {
-    std::shared_ptr<const SweepTimingDiagnostics> latest, first;
+    std::shared_ptr<const SweepTimingDiagnostics> latest, first, lastSuccess;
     std::deque<double> successfulWallMs;
     std::uint64_t successfulPasses = 0;
 };

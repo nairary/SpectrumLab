@@ -87,7 +87,7 @@ private:
     void CreateStream();
     void CloseStream(SweepCaptureSettings settings = {}, SweepSegmentDiagnostics* stats = nullptr);
     void ReceiveSweepBurst(std::span<std::complex<int16_t>> destination, std::stop_token stop,
-                           SweepCaptureSettings settings, SweepSegmentDiagnostics& stats);
+                           SweepCaptureSettings settings, bool reused, SweepSegmentDiagnostics& stats);
     void ReopenDevice(const rx::Settings* desired = nullptr);
     void RepairTransport(rx::Repair repair);
     void StartContinuous();
@@ -106,6 +106,8 @@ private:
     std::mutex rx_control_mutex_;
     std::thread::id sweep_owner_;
     std::optional<rx::Settings> sweep_restore_;
+    bool reusable_burst_complete_ = false;
+    std::optional<int64_t> previous_last_tick_;
     bool sweep_tuned_ = false;
     bool manual_controls_ = false;
     bool cleanup_failed_ = false;

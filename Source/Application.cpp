@@ -396,6 +396,9 @@ void Application::ShowSweepControls(const USRPDevice::ReceiverInfo* receiver)
     ImGui::EndDisabled();
     if (ImGui::TreeNode("Advanced capture settings"))
     {
+        ImGui::Checkbox("Immediate Start (off: Timed Start)", &config.capture.immediate);
+        ImGui::Checkbox("Reuse RX streamer", &config.capture.reuse);
+        ImGui::Checkbox("High-resolution Windows timer", &config.capture.highResolution);
         ImGui::SliderInt("Timed Start Lead (ms)", &config.capture.leadMs, 2, 50, "%d", ImGuiSliderFlags_AlwaysClamp);
         ImGui::SliderInt("Drain Timeout (ms)", &config.capture.drainMs, 1, 20, "%d", ImGuiSliderFlags_AlwaysClamp);
         ImGui::SliderInt("Required Quiet Reads", &config.capture.quietReads, 1, 8, "%d", ImGuiSliderFlags_AlwaysClamp);
@@ -556,15 +559,17 @@ void showSweepDiagnostics(const SweepEngine& sweep)
         ImGui::TextDisabled("Waiting for the first pass");
         return;
     }
-    static bool showFirst = false;
-    ImGui::Checkbox("Inspect first pass since launch", &showFirst);
-    const auto& report = *(showFirst ? history.first : history.latest);
+    static int view = 0;
+    ImGui::Combo("Report", &view, "Latest pass\0First pass\0Last successful pass\0");
+    const auto selected = view == 1 ? history.first : view == 2 ? history.lastSuccess : history.latest;
+    if (!selected) { ImGui::TextDisabled("No successful pass yet"); return; }
+    const auto& report = *selected;
     const auto& config = report.config;
     const auto sum = report.totals();
     const auto stats = sweepWallStats(history.successfulWallMs);
     std::ostringstream details;
     details << std::fixed << std::setprecision(3)
-            << (showFirst ? "First pass" : "Latest pass") << " | " << report.status
+            << (view == 1 ? "First pass" : view == 2 ? "Last successful pass" : "Latest pass") << " | " << report.status
             << "\nSweep center " << config.centerHz / 1e6 << " MHz | Span " << config.spanHz / 1e6
             << " MHz | RBW " << config.rbwHz / 1e6 << " MHz | Requested rate " << config.sampleRateHz / 1e6
             << " MS/s | " << config.points << " points | Gain " << config.gainDb << " dB | "
@@ -572,6 +577,9 @@ void showSweepDiagnostics(const SweepEngine& sweep)
             << "\nRequested IQ time " << config.captureSeconds * 1000 << " ms | FFT count " << report.fftCount
             << " | START lead " << config.capture.leadMs << " ms | Drain timeout " << config.capture.drainMs
             << " ms | Quiet reads " << config.capture.quietReads
+            << " | " << (config.capture.immediate ? "Immediate" : "Timed")
+            << " | Reuse " << config.capture.reuse << " | Timer " << report.timerStatus
+            << " | Mean RF sleep_for(1 ms): " << report.sleepProbeMs << " ms"
             << "\nWall " << report.total << " ms | Setup " << report.setup << " ms | Finalize " << report.finalize
             << " ms | Unexplained residual " << report.residual() << " ms";
     double acceptedMs = 0;
@@ -591,8 +599,8 @@ void showSweepDiagnostics(const SweepEngine& sweep)
     details << "\nCapture elapsed " << sum.capture << " ms | Accepted IQ " << acceptedMs
             << " ms | Capture overhead " << sum.capture - acceptedMs << " ms";
     details << "\nSuccessful passes since launch: " << history.successfulPasses
-            << " (rolling statistics, n=" << history.successfulWallMs.size() << ")";
-    if (!history.successfulWallMs.empty())
+            << " (latest configuration rolling statistics, n=" << history.successfulWallMs.size() << ")";
+    if (report.config == history.latest->config && !history.successfulWallMs.empty())
         details << " | Wall ms: min " << stats.minimum << ", mean " << stats.mean << ", median " << stats.median
                 << ", P95 " << stats.p95 << ", max " << stats.maximum;
     details << "\nFirst pass since launch: " << history.first->total << " ms | " << history.first->status;

@@ -114,7 +114,8 @@ void rx_streamer::issue_stream_cmd(const stream_cmd_t& cmd)
     CHECK(owner_ == std::this_thread::get_id());
     if (cmd.stream_mode != stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS)
     {
-        CHECK(cmd_.stream_mode == stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS && !cmd.stream_now);
+        CHECK(cmd_.stream_mode == stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS ||
+              (cmd_.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE && offset_ == cmd_.num_samps));
         sequence_ = 0;
         offset_ = 0;
         starved_ = radio.starve_starts > 0;
@@ -134,6 +135,8 @@ void rx_streamer::issue_stream_cmd(const stream_cmd_t& cmd)
         residual_ = 1;
     }
     cmd_ = cmd;
+    if (cmd.stream_now && cmd.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE)
+        cmd_.time_spec = time_spec_t(radio.clock++);
 }
 
 size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double timeout_seconds)
@@ -155,7 +158,7 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double tim
     if (starved_) { std::this_thread::sleep_for(12ms); return timeout(); }
 
     const double rate = radio.settings[channel_].rate_hz;
-    const bool stale = sequence_++ == 0;
+    const bool stale = sequence_++ == 0 && !cmd_.stream_now;
     const bool finite = cmd_.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE;
     if (finite && offset_ == cmd_.num_samps) return timeout();
     const auto fault = finite && !stale ? radio.sweep_fault.load() : SweepFault::None;
@@ -172,10 +175,12 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double tim
         return 0;
     }
 
+    md.start_of_burst = !stale && offset_ == 0 && fault != SweepFault::NoSob;
     md.has_time_spec = true;
     const size_t gap = fault == SweepFault::Gap && offset_ != 0 ? 12 : 0;
     md.time_spec = stale ? time_spec_t(cmd_.time_spec.get_real_secs() - 0.04) :
         cmd_.time_spec + time_spec_t::from_ticks(offset_ + gap, rate);
+    if (fault == SweepFault::ReplayedBurst) md.time_spec = time_spec_t::from_ticks(offset_, rate);
     if (fault == SweepFault::Untimed) md.has_time_spec = false;
     if (finite)
     {
@@ -198,7 +203,7 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double tim
         if (finite)
         {
             radio.sweep_samples += size;
-            md.end_of_burst = offset_ == cmd_.num_samps || fault == SweepFault::EarlyEnd;
+            md.end_of_burst = fault != SweepFault::NoEob && (offset_ == cmd_.num_samps || fault == SweepFault::EarlyEnd);
         }
     }
     std::this_thread::sleep_for(1ms);

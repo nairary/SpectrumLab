@@ -37,6 +37,9 @@ private:
 
 struct SweepSegmentDiagnostics
 {
+    std::uint64_t reuses = 0, fast = 0, cleanup = 0, immediate = 0, timed = 0, recovery = 0;
+    double sleepMs = 0;
+    std::uint64_t sleeps = 0;
     double tune = 0, lock = 0, settle = 0, create = 0, preDrain = 0, hwClock = 0, start = 0;
     double recv = 0, continuity = 0, stop = 0, postDrain = 0, destroy = 0, dsp = 0, stitch = 0;
     double drainRecv = 0, allRecv = 0;
@@ -83,6 +86,9 @@ struct SweepCountField
     std::uint64_t SweepSegmentDiagnostics::*member;
 };
 inline constexpr SweepCountField sweepCounts[] = {
+    {"Streamer reuse", &SweepSegmentDiagnostics::reuses}, {"Fast completion", &SweepSegmentDiagnostics::fast},
+    {"Full cleanup", &SweepSegmentDiagnostics::cleanup}, {"Recovery", &SweepSegmentDiagnostics::recovery},
+    {"Immediate starts", &SweepSegmentDiagnostics::immediate}, {"Timed starts", &SweepSegmentDiagnostics::timed},
     {"Requested IQ", &SweepSegmentDiagnostics::requested}, {"Received IQ", &SweepSegmentDiagnostics::received},
     {"Accepted IQ", &SweepSegmentDiagnostics::accepted}, {"Payload recv calls", &SweepSegmentDiagnostics::reads},
     {"Timeouts", &SweepSegmentDiagnostics::timeouts}, {"Overflows", &SweepSegmentDiagnostics::overflows},
@@ -99,6 +105,8 @@ struct SweepTimingDiagnostics
     SweepConfig config;
     std::vector<SweepSegmentDiagnostics> segments;
     std::string status;
+    std::string timerStatus;
+    double sleepProbeMs = 0;
     double setup = 0, finalize = 0, total = 0;
     std::size_t fftCount = 0;
 

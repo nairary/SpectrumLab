@@ -10,6 +10,9 @@ struct SweepCaptureSettings
     int drainMs = 20;
     int quietReads = 2;
 
+    bool immediate = false, reuse = false, highResolution = false;
+    bool operator==(const SweepCaptureSettings&) const = default;
+
     bool valid() const
     {
         return leadMs >= 2 && leadMs <= 50 && drainMs >= 1 && drainMs <= 20 &&
@@ -33,4 +36,5 @@ struct SweepConfig
     double gainDb = 0;
     double sampleRateHz = 100e6;
     SweepCaptureSettings capture;
+    bool operator==(const SweepConfig&) const = default;
 };
