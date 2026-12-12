@@ -7,7 +7,7 @@
 
 namespace mock_uhd {
 
-enum class SweepFault { None, Timeout, Overflow, Sequence, Gap, Untimed, EarlyEnd, NoSob, NoEob, ReplayedBurst, Late, Unlocked };
+enum class SweepFault { None, Timeout, Overflow, Sequence, Gap, Untimed, EarlyEnd, NoSob, SecondSob, Fragment, NoEob, ReplayedBurst, Late, Unlocked };
 
 struct Radio
 {
@@ -18,6 +18,7 @@ struct Radio
     std::atomic_int rate_100msps_readback = 100'000'000;
     std::atomic<SweepFault> sweep_fault = SweepFault::None;
     std::atomic_int last_lead_ms = 0, last_drain_ms = 0;
+    std::atomic_int fail_at_burst = 0, last_buffer_bytes = 0, stream_creations = 0;
     std::atomic_int sweep_starts = 0;
     std::atomic_size_t sweep_samples = 0;
     std::array<rx::Settings, 2> settings;

@@ -11,12 +11,18 @@ struct SweepCaptureSettings
     int quietReads = 2;
 
     bool immediate = false, reuse = false, highResolution = false;
+    bool backgroundProtection = false;
+    bool setRxPriority = false;
+    int rxPriority = 1; // Normal, Above normal, High
+    int recvBufferMiB = 0; // UHD default
+    bool autoRecover = true;
     bool operator==(const SweepCaptureSettings&) const = default;
 
     bool valid() const
     {
         return leadMs >= 2 && leadMs <= 50 && drainMs >= 1 && drainMs <= 20 &&
-               quietReads >= 1 && quietReads <= 8;
+               quietReads >= 1 && quietReads <= 8 && rxPriority >= 0 && rxPriority <= 2 &&
+               (recvBufferMiB == 0 || recvBufferMiB == 16 || recvBufferMiB == 32 || recvBufferMiB == 64);
     }
 };
 

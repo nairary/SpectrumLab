@@ -84,7 +84,7 @@ private:
     ReceiverInfo ReadReceiverInfo(size_t channel);
     void ApplySettings(const rx::Settings& settings);
     void PublishInfo(ReceiverInfo info);
-    void CreateStream();
+    void CreateStream(int recvBufferMiB = 0);
     void CloseStream(SweepCaptureSettings settings = {}, SweepSegmentDiagnostics* stats = nullptr);
     void ReceiveSweepBurst(std::span<std::complex<int16_t>> destination, std::stop_token stop,
                            SweepCaptureSettings settings, bool reused, SweepSegmentDiagnostics& stats);

@@ -94,6 +94,8 @@ time_spec_t usrp::multi_usrp::get_time_now() const { return time_spec_t(radio.cl
 rx_streamer::sptr usrp::multi_usrp::get_rx_stream(const stream_args_t& args)
 {
     CHECK(args.channels.size() == 1);
+    ++radio.stream_creations;
+    radio.last_buffer_bytes = std::stoi(args.args.get("recv_buff_size", "0"));
     const auto channel = args.channels.front();
     CHECK(channel < radio.settings.size());
     return std::make_shared<rx_streamer>(channel);
@@ -161,7 +163,9 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double tim
     const bool stale = sequence_++ == 0 && !cmd_.stream_now;
     const bool finite = cmd_.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE;
     if (finite && offset_ == cmd_.num_samps) return timeout();
-    const auto fault = finite && !stale ? radio.sweep_fault.load() : SweepFault::None;
+    auto fault = finite && !stale ? radio.sweep_fault.load() : SweepFault::None;
+    if (finite && offset_ >= 4096 && radio.sweep_starts.load() == radio.fail_at_burst.load())
+        fault = SweepFault::Sequence;
     if (fault == SweepFault::Late)
     {
         md.error_code = rx_metadata_t::ERROR_CODE_LATE_COMMAND;
@@ -176,6 +180,8 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double tim
     }
 
     md.start_of_burst = !stale && offset_ == 0 && fault != SweepFault::NoSob;
+    if (fault == SweepFault::SecondSob && offset_) md.start_of_burst = true;
+    if (fault == SweepFault::Fragment && !offset_) md.fragment_offset = 13;
     md.has_time_spec = true;
     const size_t gap = fault == SweepFault::Gap && offset_ != 0 ? 12 : 0;
     md.time_spec = stale ? time_spec_t(cmd_.time_spec.get_real_secs() - 0.04) :

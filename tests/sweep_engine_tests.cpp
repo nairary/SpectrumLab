@@ -119,8 +119,20 @@ void TestDiagnostics(USRPDevice& receiver, SweepConfig config)
             CHECK(counts.timed + counts.immediate == 2 && (!immediate || counts.hwClock == 0));
             CHECK(report->sleepProbeMs > 0 && report->timerStatus != "Off");
         }
+    radio.sweep_fault = mock_uhd::SweepFault::NoSob;
+    CHECK(engine.Start(receiver, config, false));
+    waitFor([&] { return !engine.IsRunning(); });
+    CHECK(engine.Result() && !engine.Progress().failed);
     const auto successful = engine.Diagnostics().lastSuccess;
-    for (auto fault : {mock_uhd::SweepFault::NoSob, mock_uhd::SweepFault::NoEob,
+    CHECK(successful->segments.size() == 2);
+    const auto& first = successful->segments.front();
+    const auto& second = successful->segments.back();
+    CHECK(first.firstAdmitted && !first.firstAdmitted->sob && first.firstAdmitted->hasTime);
+    CHECK(!first.firstAdmitted->previousLastTick && second.firstAdmitted->previousLastTick);
+    CHECK(second.firstAdmitted->firstSample > second.firstAdmitted->previousLastTick);
+    CHECK(second.maxRecvMs > 0 && second.maxRecvGapMs > 0 && second.maxRecvMs <= second.recv);
+    for (auto fault : {mock_uhd::SweepFault::SecondSob, mock_uhd::SweepFault::Fragment,
+                       mock_uhd::SweepFault::Untimed, mock_uhd::SweepFault::NoEob,
                        mock_uhd::SweepFault::ReplayedBurst, mock_uhd::SweepFault::Gap})
     {
         radio.sweep_fault = fault;
@@ -129,6 +141,13 @@ void TestDiagnostics(USRPDevice& receiver, SweepConfig config)
         const auto snapshot = engine.Diagnostics();
         CHECK(engine.Progress().failed && !engine.Result() && snapshot.lastSuccess == successful);
         CHECK(snapshot.latest->totals().recovery == 1 && snapshot.latest->totals().cleanup == 1);
+        CHECK(snapshot.lastFailure == snapshot.latest && snapshot.latest->segments.back().firstRead);
+        if (fault == mock_uhd::SweepFault::Fragment)
+            CHECK(snapshot.latest->segments.back().firstRead->fragmentOffset == 13);
+        if (fault == mock_uhd::SweepFault::Untimed)
+            CHECK(!snapshot.latest->segments.back().firstRead->hasTime);
+        if (fault == mock_uhd::SweepFault::ReplayedBurst)
+            CHECK(snapshot.latest->status.find("clock reset") != std::string::npos);
     }
     radio.sweep_fault = mock_uhd::SweepFault::None;
     config.captureSeconds = 0.1;
@@ -156,6 +175,72 @@ void TestDiagnostics(USRPDevice& receiver, SweepConfig config)
     CHECK(history.first->config.spanHz == 100e6);
     const auto stats = sweepWallStats({4, 1, 10, 2});
     CHECK(stats.minimum == 1 && stats.mean == 4.25 && stats.median == 3 && stats.p95 == 10 && stats.maximum == 10);
+}
+
+void TestBackgroundRecovery(USRPDevice& receiver, SweepConfig config)
+{
+    auto& radio = mock_uhd::radio;
+    SweepEngine engine;
+    config.capture.reuse = true;
+    config.capture.immediate = true;
+    config.capture.backgroundProtection = true;
+    config.capture.setRxPriority = true;
+    config.capture.recvBufferMiB = 32;
+    engine.UpdateWindow(true, false);
+    const auto starts = radio.sweep_starts.load();
+    const auto streams = radio.stream_creations.load();
+    // Fail on the second segment of pass two after some valid payload.
+    radio.fail_at_burst = starts + 4;
+    CHECK(engine.Start(receiver, config, true));
+    waitFor([&] { return engine.Result() != nullptr; });
+    const auto previous = engine.Result();
+    engine.UpdateWindow(false, true);
+    waitFor([&] { return engine.Diagnostics().retries > 0 || !engine.IsRunning(); });
+    const auto failed = engine.Diagnostics();
+    CHECK(engine.IsRunning() && engine.Result() == previous && failed.failedPasses == 1);
+    CHECK(failed.lastFailure && failed.lastFailure->segments.size() == 2);
+    CHECK(failed.lastFailure->windowEnd.minimized && !failed.lastFailure->windowEnd.focused);
+    CHECK(failed.lastFailure->windowEnd.changedUnixMs > 0 && failed.lastFailure->windowEnd.transitions == 2);
+    CHECK(failed.lastFailure->segments.back().accepted == 4096 && failed.lastFailure->totals().sequenceErrors == 1);
+    waitFor([&] { return engine.Diagnostics().recoveredPasses == 1 || !engine.IsRunning(); });
+    const auto recovered = engine.Diagnostics();
+    CHECK(engine.IsRunning() && recovered.retries == 1 && recovered.successfulPasses >= 2);
+    CHECK(recovered.lastSuccess->segments.size() == 2 && recovered.lastSuccess->totals().accepted == 200001);
+    CHECK(engine.Result()->fftCount == previous->fftCount && engine.Result() != previous);
+    CHECK(radio.stream_creations == streams + 2 && radio.last_buffer_bytes == 32 * 1024 * 1024);
+    CHECK(!engine.Progress().warning.empty());
+    engine.StopAndJoin();
+    CHECK(!engine.Diagnostics().restoreStatus.empty());
+    radio.fail_at_burst = 0;
+    radio.sweep_fault = mock_uhd::SweepFault::Sequence;
+    for (bool enabled : {true, false})
+    {
+        config.capture.autoRecover = enabled;
+        const int before = radio.sweep_starts;
+        CHECK(engine.Start(receiver, config, true));
+        waitFor([&] { return !engine.IsRunning(); });
+        CHECK(engine.Progress().failed && !engine.Result());
+        CHECK(radio.sweep_starts == before + (enabled ? 3 : 1));
+        CHECK(engine.Progress().retries == (enabled ? 2u : 0u));
+    }
+    config.capture.autoRecover = true;
+    const int before = radio.sweep_starts;
+    CHECK(engine.Start(receiver, config, false));
+    waitFor([&] { return !engine.IsRunning(); });
+    CHECK(engine.Progress().failed && radio.sweep_starts == before + 1);
+    // A failed post-drain leaves transport state uncertain. Recovery belongs
+    // to RxLifecycle, not to the loop issuing consecutive finite commands.
+    const int opens = radio.opens;
+    radio.fail_drain = true;
+    CHECK(engine.Start(receiver, config, true));
+    waitFor([&] { return !engine.IsRunning(); });
+    CHECK(engine.Progress().failed && engine.Progress().retries == 0 && radio.opens > opens);
+    CHECK(radio.sweep_starts == before + 2 && !engine.Result());
+    radio.sweep_fault = mock_uhd::SweepFault::None;
+    CHECK(receiver.StartStream());
+    waitFor([&] { return receiver.GetSpectrumState() == rx::SpectrumState::Live; });
+    CHECK(radio.last_buffer_bytes == 0);
+    receiver.StopStream();
 }
 
 void TestActualRate(USRPDevice& receiver, SweepEngine& sweep, const SweepConfig& config)
@@ -216,6 +301,11 @@ int main(int argc, char** argv)
         // The odd sample budget must be shared between two segments without
         // rounding each segment independently and changing the total dwell.
         config.captureSeconds = 200001.0 / config.sampleRateHz;
+        if (argc == 2 && std::string_view(argv[1]) == "recovery")
+        {
+            TestBackgroundRecovery(receiver, config);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "diagnostics")
         {
             TestDiagnostics(receiver, config);

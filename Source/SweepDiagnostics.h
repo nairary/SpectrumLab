@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,8 +36,26 @@ private:
     SweepClock::time_point start_;
 };
 
+struct SweepBlockMetadata
+{
+    bool hasTime, sob, eob, moreFragments;
+    std::size_t fragmentOffset;
+    int errorCode;
+    double timeSeconds;
+    std::optional<std::int64_t> firstSample, previousLastTick;
+};
+
+struct SweepWindowState
+{
+    bool focused = false, minimized = false;
+    std::int64_t changedUnixMs = 0;
+    std::uint64_t transitions = 0;
+};
+
 struct SweepSegmentDiagnostics
 {
+    std::optional<SweepBlockMetadata> firstRead, firstAdmitted;
+    double maxRecvMs = 0, maxRecvGapMs = 0;
     std::uint64_t reuses = 0, fast = 0, cleanup = 0, immediate = 0, timed = 0, recovery = 0;
     double sleepMs = 0;
     std::uint64_t sleeps = 0;
@@ -105,7 +124,10 @@ struct SweepTimingDiagnostics
     SweepConfig config;
     std::vector<SweepSegmentDiagnostics> segments;
     std::string status;
-    std::string timerStatus;
+    std::string timerStatus, systemStatus;
+    SweepWindowState windowStart, windowEnd;
+    bool failed = false, retrying = false;
+    std::uint64_t session = 0;
     double sleepProbeMs = 0;
     double setup = 0, finalize = 0, total = 0;
     std::size_t fftCount = 0;

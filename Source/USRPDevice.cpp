@@ -142,16 +142,38 @@ void issueRxCommand(uhd::rx_streamer& stream, const uhd::stream_cmd_t& command, 
     }
 }
 
+// Payload only. Measure gaps at the actual UHD boundary, including the time
+// spent validating the previous block, and retain maxima if recv throws.
+struct PayloadTiming
+{
+    SweepSegmentDiagnostics& stats;
+    SweepClock::time_point lastReturn{};
+
+    void finish(SweepClock::time_point entry)
+    {
+        const auto exit = SweepClock::now();
+        if (stats.reads > 1)
+            stats.maxRecvGapMs = (std::max)(stats.maxRecvGapMs, sweepMs(lastReturn, entry));
+        stats.maxRecvMs = (std::max)(stats.maxRecvMs, sweepMs(entry, exit));
+        stats.recv += sweepMs(entry, exit);
+        lastReturn = exit;
+    }
+};
+
 rx::Read readUhd(uhd::rx_streamer& stream, std::span<std::complex<int16_t>> buffer, double timeout,
-                 uhd::rx_metadata_t& metadata, double* recv_ms = nullptr)
+                 uhd::rx_metadata_t& metadata, double* drain_ms = nullptr, PayloadTiming* payload = nullptr)
 {
     rx::Read read;
-    try
+    SweepTimer drainTimer(drain_ms);
+    const auto entry = payload ? SweepClock::now() : SweepClock::time_point{};
+    try { read.count = stream.recv(buffer.data(), buffer.size(), metadata, timeout); }
+    catch (const std::exception& e)
     {
-        SweepTimer timer(recv_ms);
-        read.count = stream.recv(buffer.data(), buffer.size(), metadata, timeout);
+        if (payload) payload->finish(entry);
+        throw rx::TransportError(std::string("UHD recv | ") + e.what());
     }
-    catch (const std::exception& e) { throw rx::TransportError(std::string("UHD recv | ") + e.what()); }
+    if (payload) payload->finish(entry);
+    drainTimer.finish();
     read.out_of_sequence = metadata.out_of_sequence;
     read.end_of_burst = metadata.end_of_burst;
     using Code = uhd::rx_metadata_t;
@@ -300,7 +322,7 @@ bool USRPDevice::CanAdjustRx() const
     return manual_controls_ && (state == rx::State::Idle || state == rx::State::SpectrumReceiving);
 }
 
-void USRPDevice::CreateStream()
+void USRPDevice::CreateStream(int recvBufferMiB)
 {
     if (reopen_required_ || !usrp_device_)
         ReopenDevice();
@@ -308,13 +330,17 @@ void USRPDevice::CreateStream()
         throw std::logic_error("Previous UHD streamer still owns the RX path");
     uhd::stream_args_t args("sc16", "sc16");
     args.channels = {GetReceiverInfo().settings.channel};
+    if (recvBufferMiB)
+        args.args["recv_buff_size"] = std::to_string(recvBufferMiB * 1024 * 1024);
     rx_stream_ = usrp_device_->get_rx_stream(args);
+    previous_last_tick_.reset();
     std::osyncstream(std::clog) << "[RX] Created RX streamer gen " << ++streamer_generation_ << '\n';
 }
 
 void USRPDevice::CloseStream(SweepCaptureSettings settings, SweepSegmentDiagnostics* stats)
 {
     reusable_burst_complete_ = false;
+    previous_last_tick_.reset();
     if (!rx_stream_) return;
     finishCommands(commands_, *rx_stream_, buffer_, streamer_generation_, settings, stats);
     SweepTimer timer(stats ? &stats->destroy : nullptr);
@@ -327,6 +353,7 @@ void USRPDevice::CloseStream(SweepCaptureSettings settings, SweepSegmentDiagnost
 void USRPDevice::ReopenDevice(const rx::Settings* desired)
 {
     reopen_required_ = true;
+    previous_last_tick_.reset();
     try { CloseStream(); }
     catch (const std::exception& e)
     {
@@ -559,7 +586,7 @@ bool USRPDevice::CaptureSweepIQ(std::span<std::complex<int16_t>> destination, st
         {
             CloseStream();
             SweepTimer create(&stats.create);
-            CreateStream();
+            CreateStream(settings.recvBufferMiB);
         }
         reusable_burst_complete_ = false;
         ReceiveSweepBurst(destination, stop, settings, reused, stats);
@@ -586,6 +613,9 @@ bool USRPDevice::CaptureSweepIQ(std::span<std::complex<int16_t>> destination, st
         if (!failure && !stop.stop_requested()) failure = std::current_exception();
     }
     stats.allRecv = stats.recv + stats.drainRecv;
+    // A failed STOP/drain must reach lifecycle recovery before any new START.
+    if (cleanup_failed_ && !stop.stop_requested())
+        throw rx::RecoveryFailed("Sweep cleanup failed, reopening RX before releasing the session");
     if (failure) std::rethrow_exception(failure);
     return !stop.stop_requested();
 }
@@ -622,6 +652,7 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
     rx::Continuity continuity;
     rx::Integrity integrity;
     const auto fresh_deadline = issued + 750ms;
+    PayloadTiming payload{stats};
     const auto block_limit = static_cast<size_t>(std::clamp(rate * 0.02, 1.0, 64.0 * 1024));
     while (stats.accepted < destination.size())
     {
@@ -630,8 +661,16 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
         auto output = remaining.first((std::min)(remaining.size(), block_limit));
         uhd::rx_metadata_t metadata;
         ++stats.reads;
-        auto read = readUhd(*rx_stream_, output, stats.accepted ? 0.05 : 0.1, metadata, &stats.recv);
-        const auto arrived = SweepClock::now();
+        auto read = readUhd(*rx_stream_, output, stats.accepted ? 0.05 : 0.1, metadata, nullptr, &payload);
+        const auto arrived = payload.lastReturn;
+        if (metadata.has_time_spec) read.first_sample = metadata.time_spec.to_ticks(rate);
+        const auto rawFirstSample = read.first_sample;
+        const auto block = [&] {
+            return SweepBlockMetadata{metadata.has_time_spec, metadata.start_of_burst, metadata.end_of_burst,
+                metadata.more_fragments, metadata.fragment_offset, static_cast<int>(metadata.error_code),
+                metadata.time_spec.get_real_secs(), rawFirstSample, previous_last_tick_};
+        };
+        if (!stats.firstRead) stats.firstRead = block();
         if (read.count && !stats.received) stats.firstReceived = sweepMs(issued, arrived);
         stats.received += read.count;
         stats.timeouts += read.error == rx::Error::Timeout;
@@ -642,15 +681,29 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
         if (stop.stop_requested()) return;
         SweepTimer check(&stats.continuity);
         if (read.error != rx::Error::None || read.out_of_sequence)
-            throw std::runtime_error("UHD Sweep IQ rejected: " + read.detail);
-        if (!read.count || !metadata.has_time_spec || read.count > output.size())
-            throw std::runtime_error("UHD Sweep IQ rejected: missing samples or timestamp");
-        read.first_sample = metadata.time_spec.to_ticks(rate);
+            throw rx::TransportError("UHD Sweep IQ rejected: " + read.detail);
+        if (!read.count || read.count > output.size())
+            throw rx::TransportError("UHD Sweep IQ rejected: invalid sample count");
+        if (!read.first_sample)
+            throw rx::TransportError("UHD Sweep IQ rejected: missing timestamp");
         if (settings.immediate)
         {
-            if (metadata.start_of_burst != (stats.accepted == 0) ||
-                (!stats.accepted && previous_last_tick_ && *read.first_sample <= *previous_last_tick_))
-                throw std::runtime_error("Immediate burst: missing fresh timestamped start or unexpected SOB");
+            // UHD 4.10 rx_streamer_zero_copy explicitly sets SOB=false. The first
+            // packet must follow either a fresh drain or an exact, confirmed EOB.
+            if (!stats.accepted && metadata.fragment_offset != 0)
+                throw rx::TransportError("Immediate burst: first block starts inside a packet");
+            if (stats.accepted && metadata.start_of_burst && metadata.fragment_offset == 0)
+                throw rx::TransportError("Immediate burst: unexpected second SOB");
+            if (!stats.accepted && reused)
+            {
+                if (!previous_last_tick_)
+                    throw rx::TransportError("Immediate burst: previous EOB timestamp unavailable");
+                if (*read.first_sample <= *previous_last_tick_)
+                {
+                    ++stats.discontinuities;
+                    throw rx::TransportError("Immediate burst: timestamp overlaps previous burst or device clock reset");
+                }
+            }
         }
         else if (!stats.accepted)
         {
@@ -660,22 +713,23 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
             if (!fresh)
             {
                 if (SweepClock::now() >= fresh_deadline)
-                    throw std::runtime_error("UHD Sweep IQ rejected: stale IQ after timed start");
+                    throw rx::TransportError("UHD Sweep IQ rejected: stale IQ after timed start");
                 continue;
             }
             if (*read.first_sample > start_tick + 1)
             {
                 ++stats.discontinuities;
-                throw std::runtime_error("UHD Sweep IQ rejected: missing samples at timed start");
+                throw rx::TransportError("UHD Sweep IQ rejected: missing samples at timed start");
             }
         }
         if (continuity.observe(read, output.size(), integrity))
         {
             ++stats.discontinuities;
-            throw std::runtime_error("UHD Sweep IQ rejected: data discontinuity");
+            throw rx::TransportError("UHD Sweep IQ rejected: data discontinuity");
         }
         if (!stats.accepted)
         {
+            stats.firstAdmitted = block();
             firstAccepted = arrived;
             stats.firstAccepted = sweepMs(issued, arrived);
         }
@@ -684,15 +738,15 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
         if (read.end_of_burst)
         {
             if (stats.accepted != destination.size())
-                throw std::runtime_error("UHD Sweep IQ rejected: incomplete burst");
+                throw rx::TransportError("UHD Sweep IQ rejected: incomplete burst");
             if (*read.first_sample > (std::numeric_limits<int64_t>::max)() - static_cast<int64_t>(read.count - 1))
-                throw std::runtime_error("Invalid final IQ timestamp");
+                throw rx::TransportError("Invalid final IQ timestamp");
             previous_last_tick_ = *read.first_sample + static_cast<int64_t>(read.count - 1);
             stats.finalEob = 1;
         }
     }
     if ((settings.immediate || settings.reuse) && !stats.finalEob)
-        throw std::runtime_error("Finite burst: missing final EOB");
+        throw rx::TransportError("Finite burst: missing final EOB");
 }
 
 rx::Statistics USRPDevice::GetRxStatistics() const
