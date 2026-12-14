@@ -16,6 +16,8 @@ struct SweepCaptureSettings
     int rxPriority = 1; // Normal, Above normal, High
     int recvBufferMiB = 0; // UHD default
     bool autoRecover = true;
+    bool fallbackToTimed = false;
+    bool protectTimer = true, protectSpeed = true;
     bool operator==(const SweepCaptureSettings&) const = default;
 
     bool valid() const

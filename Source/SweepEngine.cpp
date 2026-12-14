@@ -2,6 +2,8 @@
 
 #include "MeasurementFFT.h"
 #include "SweepPlanner.h"
+#include "SweepPowerPolicy.h"
+#include <bit>
 #include "USRPDevice.h"
 
 #include <algorithm>
@@ -27,20 +29,12 @@ public:
     explicit SessionPolicy(const SweepCaptureSettings& settings)
     {
 #ifdef _WIN32
-        if (settings.backgroundProtection)
+        if (settings.backgroundProtection && (settings.protectSpeed || settings.protectTimer))
         {
-            if (GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &original_, sizeof(original_)))
-            {
-                getPower_ = 0;
-                auto desired = original_;
-                constexpr ULONG flags = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION |
-                                        PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-                desired.ControlMask |= flags;
-                desired.StateMask &= ~flags;
-                setPower_ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
-                                                  &desired, sizeof(desired)) ? 0 : GetLastError();
-            }
-            else getPower_ = GetLastError();
+            getPower_ = ReadPower(PROCESS_POWER_THROTTLING_CURRENT_VERSION);
+            if (getPower_ == ERROR_INVALID_PARAMETER)
+                getZero_ = ReadPower(0);
+            power_.Apply(settings.protectSpeed, settings.protectTimer, SetPower);
         }
         originalPriority_ = GetThreadPriority(GetCurrentThread());
         if (originalPriority_ == THREAD_PRIORITY_ERROR_RETURN) getPriorityError_ = GetLastError();
@@ -72,7 +66,7 @@ public:
     std::string Status() const
     {
 #ifdef _WIN32
-        return "ProcessPowerThrottling Get=" + Result(getPower_) + " Set=" + Result(setPower_) +
+        return PowerStatus() +
             " | GetThreadPriority=" + Priority(originalPriority_, getPriorityError_) +
             " SetThreadPriority=" + Result(setPriority_) + " Readback=" + Priority(currentPriority_, readbackError_);
 #else
@@ -88,9 +82,7 @@ public:
         if (begin_ == TIMERR_NOERROR) end_ = timeEndPeriod(1);
         if (setPriority_ == 0)
             restorePriority_ = SetThreadPriority(GetCurrentThread(), originalPriority_) ? 0 : GetLastError();
-        if (setPower_ == 0)
-            restorePower_ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
-                                                   &original_, sizeof(original_)) ? 0 : GetLastError();
+        power_.Restore(SetPower);
 #endif
     }
 
@@ -98,7 +90,8 @@ public:
     {
 #ifdef _WIN32
         return "timeEndPeriod=" + Result(end_) + " | Restore priority=" + Result(restorePriority_) +
-               " | Restore ProcessPowerThrottling=" + Result(restorePower_);
+               " | " + CallStatus(power_.original ? "Restore saved power policy" :
+                                     "Reset to system-managed policy (original unknown)", power_.restore);
 #else
         return "N/A";
 #endif
@@ -114,8 +107,67 @@ private:
     {
         return value == THREAD_PRIORITY_ERROR_RETURN ? Result(error) : std::to_string(value);
     }
-    PROCESS_POWER_THROTTLING_STATE original_{PROCESS_POWER_THROTTLING_CURRENT_VERSION, 0, 0};
-    std::optional<DWORD> getPower_, setPower_, setPriority_, begin_, end_, restorePower_, restorePriority_;
+    using PowerState = PROCESS_POWER_THROTTLING_STATE;
+    static_assert(sizeof(PowerState) == 3 * sizeof(ULONG));
+    static_assert(SweepPowerPolicy::executionSpeed == PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    static_assert(SweepPowerPolicy::ignoreTimer == PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+#endif
+    DWORD ReadPower(ULONG version)
+    {
+        PowerState value{version, 0, 0};
+        if (!GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &value, sizeof(value)))
+            return GetLastError();
+        power_.original = SweepPowerPolicy::Masks{value.ControlMask, value.StateMask};
+        return 0;
+    }
+
+    static DWORD SetPower(SweepPowerPolicy::Masks masks)
+    {
+        PowerState value{PROCESS_POWER_THROTTLING_CURRENT_VERSION, masks.control, masks.state};
+        if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &value, sizeof(value)))
+            return GetLastError();
+        return 0;
+    }
+
+    static std::string MaskText(SweepPowerPolicy::Masks masks)
+    {
+        return " ControlMask=" + std::to_string(masks.control) + " StateMask=" + std::to_string(masks.state);
+    }
+
+    static std::string CallStatus(const char* label, const SweepPowerPolicy::Attempt& call)
+    {
+        if (!call.error) return std::string(label) + "=skipped";
+        return std::string(label) + MaskText(call.masks) + " result=" + Result(call.error);
+    }
+
+    static std::string WindowsVersion()
+    {
+        const auto module = GetModuleHandleW(L"ntdll.dll");
+        if (!module) return "ntdll unavailable";
+        using GetVersionFn = LONG (WINAPI*)(OSVERSIONINFOW*);
+        const auto getVersion = std::bit_cast<GetVersionFn>(GetProcAddress(module, "RtlGetVersion"));
+        OSVERSIONINFOW version{};
+        version.dwOSVersionInfoSize = sizeof(version);
+        if (!getVersion || getVersion(&version) != 0) return "build unknown";
+        return std::to_string(version.dwMajorVersion) + "." + std::to_string(version.dwMinorVersion) +
+               " build " + std::to_string(version.dwBuildNumber);
+    }
+
+    std::string PowerStatus() const
+    {
+        if (!getPower_) return "ProcessPowerThrottling off";
+        return "Windows " + WindowsVersion() + " | ProcessPowerThrottling size=" +
+            std::to_string(sizeof(PowerState)) + " version=" + std::to_string(PROCESS_POWER_THROTTLING_CURRENT_VERSION) +
+            " | GetProcessInformation(current)=" + Result(getPower_) + " Get(zero)=" + Result(getZero_) +
+            (power_.original ? MaskText(*power_.original) : " original unknown") +
+            "\nSetProcessInformation: " + CallStatus("EXECUTION_SPEED", power_.speed) + " | " +
+            CallStatus("IGNORE_TIMER_RESOLUTION", power_.timer) + " | " + CallStatus("timer only", power_.timerOnly) +
+            (power_.applied ? " | Last successful request" + MaskText(*power_.applied) : " | No request accepted");
+    }
+
+    SweepPowerPolicy power_;
+    std::optional<DWORD> getPower_, getZero_, setPriority_, begin_, end_, restorePriority_;
     DWORD getPriorityError_ = 0, readbackError_ = 0;
     int originalPriority_ = 0, currentPriority_ = 0;
     bool restored_ = false;
@@ -334,10 +386,12 @@ void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous,
         session = ++diagnostics_.session;
         diagnostics_.restoreStatus.clear();
     }
+    const auto systemStatus = policy.Status();
     const auto initReport = [&] {
         report.config = config;
+        report.fallbackActive = progress.fallbackActive;
         report.timerStatus = policy.TimerStatus();
-        report.systemStatus = policy.Status();
+        report.systemStatus = systemStatus;
         report.session = session;
         report.windowStart = WindowState();
     };
@@ -446,6 +500,14 @@ void SweepEngine::Run(USRPDevice& receiver, SweepConfig config, bool continuous,
                         ++progress.retries;
                         progress.warning = error.what();
                         progress.status = "Discarded incomplete pass, restarting from segment 1";
+                        if (config.capture.immediate && config.capture.fallbackToTimed && consecutiveRetries == 2)
+                        {
+                            // The failed report retains its original start mode.
+                            // The final retry gets a fresh stitcher and a new timing series.
+                            config.capture.immediate = false;
+                            progress.fallbackActive = true;
+                            progress.status = "Two Immediate failures, restarting with Timed Start";
+                        }
                         report.status = progress.warning;
                         report.failed = true;
                         report.retrying = true;

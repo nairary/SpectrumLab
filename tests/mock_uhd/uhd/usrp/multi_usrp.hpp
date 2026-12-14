@@ -14,13 +14,27 @@ namespace uhd {
 class time_spec_t
 {
 public:
-    time_spec_t(double seconds = 0) : seconds_(seconds) {}
-    double get_real_secs() const { return seconds_; }
-    int64_t to_ticks(double rate) const { return std::llround(seconds_ * rate); }
-    static time_spec_t from_ticks(int64_t tick, double rate) { return tick / rate; }
-    time_spec_t operator+(time_spec_t other) const { return seconds_ + other.seconds_; }
+    time_spec_t(double seconds = 0) : time_spec_t(0, seconds) {}
+    time_spec_t(int64_t full, double fraction)
+        : full_(full + static_cast<int64_t>(std::floor(fraction))), fraction_(fraction - std::floor(fraction)) {}
+    double get_real_secs() const { return full_ + fraction_; }
+    int64_t get_full_secs() const { return full_; }
+    double get_frac_secs() const { return fraction_; }
+    int64_t to_ticks(double rate) const
+    {
+        const auto whole = static_cast<int64_t>(rate);
+        return full_ * whole + static_cast<int64_t>(full_ * (rate - whole) + fraction_ * rate + 0.5);
+    }
+    static time_spec_t from_ticks(int64_t tick, double rate)
+    {
+        const auto seconds = tick / static_cast<int64_t>(rate);
+        return {seconds, (tick - seconds * rate) / rate};
+    }
+    time_spec_t operator+(time_spec_t rhs) const { return {full_ + rhs.full_, fraction_ + rhs.fraction_}; }
+    time_spec_t operator-(time_spec_t rhs) const { return {full_ - rhs.full_, fraction_ - rhs.fraction_}; }
 private:
-    double seconds_;
+    int64_t full_;
+    double fraction_;
 };
 
 struct stream_cmd_t

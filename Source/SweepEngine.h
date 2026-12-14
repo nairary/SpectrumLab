@@ -21,6 +21,7 @@ struct SweepProgress
     double loHz = 0;
     double actualRateHz = 0;
     unsigned retries = 0;
+    bool fallbackActive = false;
     std::string warning = {};
 };
 

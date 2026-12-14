@@ -408,6 +408,10 @@ void Application::ShowSweepControls(const USRPDevice::ReceiverInfo* receiver)
         ImGui::Checkbox("Reuse RX streamer", &config.capture.reuse);
         ImGui::Checkbox("High-resolution Windows timer", &config.capture.highResolution);
         ImGui::Checkbox("Background RX protection", &config.capture.backgroundProtection);
+        ImGui::BeginDisabled(!config.capture.backgroundProtection);
+        ImGui::Checkbox("Honor timer resolution", &config.capture.protectTimer);
+        ImGui::Checkbox("Disable speed throttling", &config.capture.protectSpeed);
+        ImGui::EndDisabled();
         ImGui::Checkbox("Set RX thread priority", &config.capture.setRxPriority);
         ImGui::BeginDisabled(!config.capture.setRxPriority);
         ImGui::Combo("RX priority", &config.capture.rxPriority, "Normal\0Above normal\0High\0");
@@ -417,6 +421,9 @@ void Application::ShowSweepControls(const USRPDevice::ReceiverInfo* receiver)
         if (ImGui::Combo("UHD RX buffer", &selected, "UHD default\0" "16 MiB\0" "32 MiB\0" "64 MiB\0"))
             config.capture.recvBufferMiB = sizes[selected];
         ImGui::Checkbox("Auto-recover Continuous Sweep", &config.capture.autoRecover);
+        ImGui::BeginDisabled(!config.capture.autoRecover || !config.capture.immediate);
+        ImGui::Checkbox("Fall back to Timed after 2 failures", &config.capture.fallbackToTimed);
+        ImGui::EndDisabled();
         ImGui::SliderInt("Timed Start Lead (ms)", &config.capture.leadMs, 2, 50, "%d", ImGuiSliderFlags_AlwaysClamp);
         ImGui::SliderInt("Drain Timeout (ms)", &config.capture.drainMs, 1, 20, "%d", ImGuiSliderFlags_AlwaysClamp);
         ImGui::SliderInt("Required Quiet Reads", &config.capture.quietReads, 1, 8, "%d", ImGuiSliderFlags_AlwaysClamp);
@@ -468,6 +475,8 @@ void Application::ShowSweepControls(const USRPDevice::ReceiverInfo* receiver)
     if (!progress.status.empty()) ImGui::TextWrapped("%s", progress.status.c_str());
     if (progress.retries)
         ImGui::TextColored(ImVec4(1, 0.75f, 0.25f, 1), "RX retries this session: %u", progress.retries);
+    if (progress.fallbackActive)
+        ImGui::TextColored(ImVec4(1, 0.75f, 0.25f, 1), "Immediate failed twice. Using Timed Start.");
     if (!progress.warning.empty()) ImGui::TextWrapped("Last RX warning: %s", progress.warning.c_str());
     if (running && progress.actualCenterHz > 0)
     {
@@ -608,6 +617,8 @@ void showSweepDiagnostics(const SweepEngine& sweep)
     constexpr const char* priorities[] = {"Normal", "Above normal", "High"};
     details << "\nBackground protection " << config.capture.backgroundProtection
             << " | RX priority " << (config.capture.setRxPriority ? priorities[config.capture.rxPriority] : "Inherited")
+            << " | Timer protection " << config.capture.protectTimer << " | Speed protection " << config.capture.protectSpeed
+            << " | Fallback enabled " << config.capture.fallbackToTimed << " | Fallback active " << report.fallbackActive
             << " | Auto recovery " << config.capture.autoRecover << "\n" << report.systemStatus;
     if (report.session == history.session && !history.restoreStatus.empty())
         details << "\n" << history.restoreStatus;
@@ -629,7 +640,29 @@ void showSweepDiagnostics(const SweepEngine& sweep)
                 << " fragment_offset=" << block.fragmentOffset << " more_fragments=" << block.moreFragments
                 << " first_sample=" << (block.firstSample ? std::to_string(*block.firstSample) : "N/A")
                 << " previous_last_tick=" << (block.previousLastTick ? std::to_string(*block.previousLastTick) : "N/A")
-                << " metadata.error_code=" << block.errorCode;
+                << " metadata.error_code=" << block.errorCode << " out_of_sequence=" << block.outOfSequence
+                << " count=" << block.count;
+        if (block.hasTime)
+            details << " full_secs=" << block.fullSeconds << " frac_secs=" << std::defaultfloat
+                    << std::setprecision(17) << block.fractionalSeconds << std::fixed << std::setprecision(3)
+                    << " master_ticks=" << (block.masterTicks ? std::to_string(*block.masterTicks) : "N/A");
+    };
+    const auto boundaryLines = [&](const SweepBoundary& event) {
+        details << "\n" << event.reason << " | accepted_before=" << event.acceptedBefore
+                << " expected_first_sample=" << (event.expected ? std::to_string(*event.expected) : "N/A")
+                << " actual_first_sample=" << (event.actual ? std::to_string(*event.actual) : "N/A")
+                << " signed_delta_samples=";
+        if (event.difference)
+            details << std::showpos << std::setprecision(9) << *event.difference << std::noshowpos << std::setprecision(3);
+        else details << "N/A";
+        if (event.previous && event.previous->firstSample && event.current.firstSample)
+        {
+            const auto absoluteDelta = static_cast<long double>(*event.current.firstSample) -
+                                       *event.previous->firstSample - event.previous->count;
+            details << " absolute_tick_delta_samples=" << std::showpos << absoluteDelta << std::noshowpos;
+        }
+        if (event.previous) blockLine("Previous block", *event.previous);
+        blockLine("Current block", event.current);
     };
     double acceptedMs = 0;
     for (std::size_t i = 0; i < report.segments.size(); ++i)
@@ -646,11 +679,17 @@ void showSweepDiagnostics(const SweepEngine& sweep)
         else details << " | No tune readback";
         details << " | Max recv gap " << seg.maxRecvGapMs << " ms | Max recv duration " << seg.maxRecvMs << " ms";
         if (seg.firstRead && (!seg.firstAdmitted || seg.stale)) blockLine("First read", *seg.firstRead);
+        if (seg.generation)
+            details << "\nGeneration " << seg.generation << " | " << (seg.reusedStream ? "Reused" : "Fresh")
+                    << " | " << (seg.immediateStart ? "Immediate" : "Timed") << " | Fs " << seg.rateHz
+                    << " Hz | Master clock " << seg.masterClockHz << " Hz";
         if (seg.firstAdmitted) blockLine("First accepted", *seg.firstAdmitted);
+        if (seg.rejectedBoundary) boundaryLines(*seg.rejectedBoundary);
+        if (seg.roundingBoundary) boundaryLines(*seg.roundingBoundary);
     }
     details << "\nCapture elapsed " << sum.capture << " ms | Accepted IQ " << acceptedMs
             << " ms | Capture overhead " << sum.capture - acceptedMs << " ms";
-    details << "\nSuccessful passes since launch: " << history.successfulPasses
+    details << "\nSuccessful passes since launch (all modes): " << history.successfulPasses
             << " | Failed " << history.failedPasses << " | Auto retries " << history.retries
             << " | Recovered passes " << history.recoveredPasses
             << " (latest configuration rolling statistics, n=" << history.successfulWallMs.size() << ")";

@@ -623,7 +623,14 @@ bool USRPDevice::CaptureSweepIQ(std::span<std::complex<int16_t>> destination, st
 void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination, std::stop_token stop,
                                   SweepCaptureSettings settings, bool reused, SweepSegmentDiagnostics& stats)
 {
-    const double rate = GetReceiverInfo().settings.rate_hz;
+    const auto info = GetReceiverInfo();
+    const double rate = info.settings.rate_hz;
+    stats.masterClockHz = info.master_clock_hz;
+    stats.generation = streamer_generation_;
+    stats.immediateStart = settings.immediate;
+    stats.reusedStream = reused;
+    const double ratio = info.master_clock_hz / rate;
+    const bool integerRatio = std::isfinite(ratio) && ratio >= 1 && ratio == std::round(ratio);
     if (!reused)
     {
         SweepTimer preDrain(&stats.preDrain);
@@ -653,6 +660,10 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
     rx::Integrity integrity;
     const auto fresh_deadline = issued + 750ms;
     PayloadTiming payload{stats};
+    std::optional<SweepBlockMetadata> previous;
+    std::optional<int64_t> expected;
+    uhd::time_spec_t origin;
+    int64_t anchor = 0;
     const auto block_limit = static_cast<size_t>(std::clamp(rate * 0.02, 1.0, 64.0 * 1024));
     while (stats.accepted < destination.size())
     {
@@ -664,13 +675,14 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
         auto read = readUhd(*rx_stream_, output, stats.accepted ? 0.05 : 0.1, metadata, nullptr, &payload);
         const auto arrived = payload.lastReturn;
         if (metadata.has_time_spec) read.first_sample = metadata.time_spec.to_ticks(rate);
-        const auto rawFirstSample = read.first_sample;
-        const auto block = [&] {
-            return SweepBlockMetadata{metadata.has_time_spec, metadata.start_of_burst, metadata.end_of_burst,
-                metadata.more_fragments, metadata.fragment_offset, static_cast<int>(metadata.error_code),
-                metadata.time_spec.get_real_secs(), rawFirstSample, previous_last_tick_};
-        };
-        if (!stats.firstRead) stats.firstRead = block();
+        const auto& time = metadata.time_spec;
+        const SweepBlockMetadata block{metadata.has_time_spec, metadata.start_of_burst, metadata.end_of_burst,
+            metadata.more_fragments, metadata.fragment_offset, static_cast<int>(metadata.error_code),
+            time.get_real_secs(), read.first_sample, previous_last_tick_, time.get_full_secs(), time.get_frac_secs(),
+            metadata.has_time_spec && validRate(info.master_clock_hz)
+                ? std::optional<int64_t>(time.to_ticks(info.master_clock_hz)) : std::nullopt,
+            read.count, read.out_of_sequence};
+        if (!stats.firstRead) stats.firstRead = block;
         if (read.count && !stats.received) stats.firstReceived = sweepMs(issued, arrived);
         stats.received += read.count;
         stats.timeouts += read.error == rx::Error::Timeout;
@@ -680,28 +692,38 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
         stats.eob += read.end_of_burst;
         if (stop.stop_requested()) return;
         SweepTimer check(&stats.continuity);
-        if (read.error != rx::Error::None || read.out_of_sequence)
-            throw rx::TransportError("UHD Sweep IQ rejected: " + read.detail);
-        if (!read.count || read.count > output.size())
-            throw rx::TransportError("UHD Sweep IQ rejected: invalid sample count");
-        if (!read.first_sample)
-            throw rx::TransportError("UHD Sweep IQ rejected: missing timestamp");
+        std::optional<double> difference;
+        auto actual = read.first_sample;
+        if (expected && actual)
+            difference = static_cast<double>(static_cast<long double>(*actual) - *expected);
+        const auto acceptedBefore = stats.accepted;
+        const auto reject = [&](const std::string& reason) -> rx::TransportError {
+            stats.rejectedBoundary = SweepBoundary{previous, block, acceptedBefore, expected, actual, difference, reason};
+            return rx::TransportError("UHD Sweep IQ rejected: " + reason);
+        };
+        if (read.out_of_sequence) throw reject("out-of-sequence: " + read.detail);
+        if (read.error == rx::Error::Overflow) throw reject("overflow: " + read.detail);
+        if (read.error != rx::Error::None) throw reject(read.detail);
+        if (!read.count || read.count > output.size()) throw reject("invalid sample count");
+        if (!read.first_sample) throw reject("missing timestamp");
         if (settings.immediate)
         {
             // UHD 4.10 rx_streamer_zero_copy explicitly sets SOB=false. The first
             // packet must follow either a fresh drain or an exact, confirmed EOB.
             if (!stats.accepted && metadata.fragment_offset != 0)
-                throw rx::TransportError("Immediate burst: first block starts inside a packet");
+                throw reject("Immediate burst: first block starts inside a packet");
             if (stats.accepted && metadata.start_of_burst && metadata.fragment_offset == 0)
-                throw rx::TransportError("Immediate burst: unexpected second SOB");
+                throw reject("Immediate burst: unexpected second SOB");
             if (!stats.accepted && reused)
             {
                 if (!previous_last_tick_)
-                    throw rx::TransportError("Immediate burst: previous EOB timestamp unavailable");
+                    throw reject("Immediate burst: previous EOB timestamp unavailable");
                 if (*read.first_sample <= *previous_last_tick_)
                 {
+                    expected = *previous_last_tick_ + 1;
+                    difference = static_cast<double>(static_cast<long double>(*actual) - *expected);
                     ++stats.discontinuities;
-                    throw rx::TransportError("Immediate burst: timestamp overlaps previous burst or device clock reset");
+                    throw reject("Immediate burst: timestamp overlaps previous burst or device clock reset");
                 }
             }
         }
@@ -713,40 +735,79 @@ void USRPDevice::ReceiveSweepBurst(std::span<std::complex<int16_t>> destination,
             if (!fresh)
             {
                 if (SweepClock::now() >= fresh_deadline)
-                    throw rx::TransportError("UHD Sweep IQ rejected: stale IQ after timed start");
+                    throw reject("stale IQ after timed start");
                 continue;
             }
             if (*read.first_sample > start_tick + 1)
             {
+                expected = start_tick;
+                difference = static_cast<double>(*actual - start_tick);
                 ++stats.discontinuities;
-                throw rx::TransportError("UHD Sweep IQ rejected: missing samples at timed start");
+                throw reject("missing samples at timed start");
             }
-        }
-        if (continuity.observe(read, output.size(), integrity))
-        {
-            ++stats.discontinuities;
-            throw rx::TransportError("UHD Sweep IQ rejected: data discontinuity");
         }
         if (!stats.accepted)
         {
-            stats.firstAdmitted = block();
+            origin = time;
+            anchor = *read.first_sample;
+        }
+        else if (settings.immediate)
+        {
+            // Absolute timestamps at half an IQ period can round in opposite
+            // directions. Subtract the split UHD time before converting to ticks.
+            const auto elapsed = time - origin;
+            const auto relative = elapsed.to_ticks(rate);
+            difference = static_cast<double>(relative) - static_cast<double>(stats.accepted);
+            if (integerRatio)
+            {
+                // A one-master-tick phase change must also fail even if rounding
+                // the elapsed time to IQ ticks would hide it.
+                const auto ticks = elapsed.to_ticks(info.master_clock_hz);
+                difference = (static_cast<double>(ticks) - stats.accepted * ratio) / ratio;
+            }
+            if ((relative > 0 && anchor > (std::numeric_limits<int64_t>::max)() - relative) ||
+                (relative < 0 && anchor < (std::numeric_limits<int64_t>::min)() - relative))
+                throw reject("timestamp outside IQ tick range");
+            actual = anchor + relative;
+            read.first_sample = actual;
+        }
+        if (continuity.observe(read, output.size(), integrity) || difference.value_or(0) != 0)
+        {
+            ++stats.discontinuities;
+            throw reject(difference.value_or(0) < 0 ? "data discontinuity: timestamp rewind" :
+                                                       "data discontinuity: timestamp jump");
+        }
+        if (settings.immediate && previous &&
+            static_cast<std::uint64_t>(*block.firstSample) - static_cast<std::uint64_t>(*previous->firstSample) != previous->count)
+        {
+            ++stats.roundingDifferences;
+            if (!stats.roundingBoundary)
+                stats.roundingBoundary = SweepBoundary{previous, block, stats.accepted, expected, actual, difference,
+                                                       "Absolute IQ rounding differs, burst-relative grid continuous"};
+        }
+        if (!stats.accepted)
+        {
+            stats.firstAdmitted = block;
             firstAccepted = arrived;
             stats.firstAccepted = sweepMs(issued, arrived);
         }
+        if (*read.first_sample > (std::numeric_limits<int64_t>::max)() - static_cast<int64_t>(read.count))
+            throw reject("invalid IQ timestamp");
+        const auto next = *read.first_sample + static_cast<int64_t>(read.count);
         stats.accepted += read.count;
         stats.acceptedSpan = sweepMs(firstAccepted, arrived);
         if (read.end_of_burst)
         {
             if (stats.accepted != destination.size())
-                throw rx::TransportError("UHD Sweep IQ rejected: incomplete burst");
-            if (*read.first_sample > (std::numeric_limits<int64_t>::max)() - static_cast<int64_t>(read.count - 1))
-                throw rx::TransportError("Invalid final IQ timestamp");
-            previous_last_tick_ = *read.first_sample + static_cast<int64_t>(read.count - 1);
+                throw reject("incomplete burst");
+            previous_last_tick_ = next - 1;
             stats.finalEob = 1;
         }
+        else if ((settings.immediate || settings.reuse) && stats.accepted == destination.size())
+            throw reject("Finite burst: missing final EOB");
+        expected = next;
+        previous = block;
     }
-    if ((settings.immediate || settings.reuse) && !stats.finalEob)
-        throw rx::TransportError("Finite burst: missing final EOB");
 }
 
 rx::Statistics USRPDevice::GetRxStatistics() const

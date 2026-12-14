@@ -43,6 +43,21 @@ struct SweepBlockMetadata
     int errorCode;
     double timeSeconds;
     std::optional<std::int64_t> firstSample, previousLastTick;
+    std::int64_t fullSeconds;
+    double fractionalSeconds;
+    std::optional<std::int64_t> masterTicks;
+    std::size_t count;
+    bool outOfSequence;
+};
+
+struct SweepBoundary
+{
+    std::optional<SweepBlockMetadata> previous;
+    SweepBlockMetadata current;
+    std::uint64_t acceptedBefore;
+    std::optional<std::int64_t> expected, actual;
+    std::optional<double> difference;
+    std::string reason;
 };
 
 struct SweepWindowState
@@ -55,6 +70,10 @@ struct SweepWindowState
 struct SweepSegmentDiagnostics
 {
     std::optional<SweepBlockMetadata> firstRead, firstAdmitted;
+    std::optional<SweepBoundary> rejectedBoundary, roundingBoundary;
+    double masterClockHz = 0;
+    std::uint64_t generation = 0, roundingDifferences = 0;
+    bool immediateStart = false, reusedStream = false;
     double maxRecvMs = 0, maxRecvGapMs = 0;
     std::uint64_t reuses = 0, fast = 0, cleanup = 0, immediate = 0, timed = 0, recovery = 0;
     double sleepMs = 0;
@@ -108,6 +127,7 @@ inline constexpr SweepCountField sweepCounts[] = {
     {"Streamer reuse", &SweepSegmentDiagnostics::reuses}, {"Fast completion", &SweepSegmentDiagnostics::fast},
     {"Full cleanup", &SweepSegmentDiagnostics::cleanup}, {"Recovery", &SweepSegmentDiagnostics::recovery},
     {"Immediate starts", &SweepSegmentDiagnostics::immediate}, {"Timed starts", &SweepSegmentDiagnostics::timed},
+    {"Absolute rounding differences", &SweepSegmentDiagnostics::roundingDifferences},
     {"Requested IQ", &SweepSegmentDiagnostics::requested}, {"Received IQ", &SweepSegmentDiagnostics::received},
     {"Accepted IQ", &SweepSegmentDiagnostics::accepted}, {"Payload recv calls", &SweepSegmentDiagnostics::reads},
     {"Timeouts", &SweepSegmentDiagnostics::timeouts}, {"Overflows", &SweepSegmentDiagnostics::overflows},
@@ -126,7 +146,7 @@ struct SweepTimingDiagnostics
     std::string status;
     std::string timerStatus, systemStatus;
     SweepWindowState windowStart, windowEnd;
-    bool failed = false, retrying = false;
+    bool failed = false, retrying = false, fallbackActive = false;
     std::uint64_t session = 0;
     double sleepProbeMs = 0;
     double setup = 0, finalize = 0, total = 0;

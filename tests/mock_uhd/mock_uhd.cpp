@@ -164,6 +164,7 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double tim
     const bool finite = cmd_.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE;
     if (finite && offset_ == cmd_.num_samps) return timeout();
     auto fault = finite && !stale ? radio.sweep_fault.load() : SweepFault::None;
+    if (radio.fault_immediate_only && !cmd_.stream_now) fault = SweepFault::None;
     if (finite && offset_ >= 4096 && radio.sweep_starts.load() == radio.fail_at_burst.load())
         fault = SweepFault::Sequence;
     if (fault == SweepFault::Late)
@@ -186,11 +187,23 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double tim
     const size_t gap = fault == SweepFault::Gap && offset_ != 0 ? 12 : 0;
     md.time_spec = stale ? time_spec_t(cmd_.time_spec.get_real_secs() - 0.04) :
         cmd_.time_spec + time_spec_t::from_ticks(offset_ + gap, rate);
+    if (finite && cmd_.stream_now && (radio.immediate_phase_ticks || radio.timestamp_shift_ticks || radio.split_packets))
+    {
+        // A 200 MHz timebase and 100 MS/s stream. UHD timestamps the packet,
+        // then advances by the fragment offset at the sample rate.
+        const auto fragment = radio.split_packets && offset_ ? 37 : 0;
+        const int64_t ticks = radio.immediate_phase_ticks + 2 * (static_cast<int64_t>(offset_) - fragment)
+                              + (offset_ ? radio.timestamp_shift_ticks.load() : 0);
+        md.time_spec = cmd_.time_spec + time_spec_t::from_ticks(ticks, 200e6)
+                     + time_spec_t::from_ticks(fragment, rate);
+        md.fragment_offset = fragment;
+        md.more_fragments = radio.split_packets && !offset_;
+    }
     if (fault == SweepFault::ReplayedBurst) md.time_spec = time_spec_t::from_ticks(offset_, rate);
     if (fault == SweepFault::Untimed) md.has_time_spec = false;
     if (finite)
     {
-        size = (std::min)({size, static_cast<size_t>(cmd_.num_samps) - offset_, size_t{4096}});
+        size = (std::min)({size, static_cast<size_t>(cmd_.num_samps) - offset_, static_cast<size_t>(radio.block_samples.load())});
         if (fault == SweepFault::EarlyEnd)
             size = (std::max)(size_t{1}, size / 2);
     }

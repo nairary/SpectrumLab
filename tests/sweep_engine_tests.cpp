@@ -1,4 +1,5 @@
 #include "SweepEngine.h"
+#include "SweepPowerPolicy.h"
 #include "USRPDevice.h"
 #include "mock_uhd_controls.h"
 #include "test_helpers.h"
@@ -243,6 +244,128 @@ void TestBackgroundRecovery(USRPDevice& receiver, SweepConfig config)
     receiver.StopStream();
 }
 
+void TestTimestampGrid(USRPDevice& receiver, SweepConfig config)
+{
+    auto& radio = mock_uhd::radio;
+    SweepEngine engine;
+    config.centerHz = 800e6;
+    config.captureSeconds = 0.008;
+    config.capture.immediate = config.capture.reuse = true;
+    radio.block_samples = 65536;
+    const auto run = [&] {
+        CHECK(engine.Start(receiver, config, false));
+        waitFor([&] { return !engine.IsRunning(); });
+        return engine.Diagnostics().latest;
+    };
+
+    const auto integral = run();
+    CHECK(engine.Result() && integral->totals().accepted == 800000);
+    CHECK(integral->totals().roundingDifferences == 0);
+    radio.immediate_phase_ticks = 1;
+    const auto half = run();
+    CHECK(engine.Result() && half->totals().accepted == 800000);
+    CHECK(half->fftCount == integral->fftCount && half->totals().discontinuities == 0);
+    const auto& rounded = half->segments.front().roundingBoundary;
+    CHECK(rounded && rounded->previous && rounded->difference == 0 && rounded->expected == rounded->actual);
+    CHECK(*rounded->current.masterTicks - *rounded->previous->masterTicks == 131072);
+    CHECK(*rounded->current.firstSample - *rounded->previous->firstSample != 65536);
+
+    // With UHD 4.10 split-time rounding these synthetic start phases put
+    // the first absolute mismatch at the reported recv boundaries.
+    for (const auto& [phase, accepted] : {std::pair{21, 458752u}, std::pair{47, 1769472u}})
+    {
+        radio.immediate_phase_ticks = phase;
+        config.captureSeconds = 0.04;
+        const auto continuous = run();
+        CHECK(engine.Result() && continuous->totals().accepted == 4000000);
+        const auto& event = continuous->segments.front().roundingBoundary;
+        CHECK(event && event->previous && event->acceptedBefore == accepted);
+        CHECK(event->difference == 0 && *event->current.masterTicks == *event->previous->masterTicks + 131072);
+        CHECK(*event->current.firstSample == *event->previous->firstSample + 65535);
+    }
+    config.captureSeconds = 0.008;
+    // Cross a whole-second boundary with a non-zero packet fragment offset.
+    radio.immediate_phase_ticks = 199950001;
+    radio.split_packets = true;
+    const auto fragmented = run();
+    CHECK(engine.Result() && fragmented->totals().accepted == 800000);
+    CHECK(fragmented->fftCount == integral->fftCount);
+    for (const int shift : {1, -1, 2, 8192, -131072, -131074})
+    {
+        radio.timestamp_shift_ticks = shift;
+        const auto failure = run();
+        CHECK(!engine.Result() && failure->failed && failure->segments.size() == 1);
+        const auto& seg = failure->segments.front();
+        CHECK(seg.masterClockHz == 200e6 && seg.rateHz == 100e6 && seg.generation > 0);
+        CHECK(seg.immediateStart && !seg.reusedStream && seg.discontinuities == 1);
+        const auto& event = seg.rejectedBoundary;
+        CHECK(event && event->previous && event->acceptedBefore == 65536 && seg.accepted == 65536);
+        CHECK(event->previous->count == 65536 && event->current.count == 65536);
+        CHECK(event->previous->moreFragments && event->current.fragmentOffset == 37);
+        CHECK(event->difference == shift / 2.0);
+        CHECK(*event->current.masterTicks - *event->previous->masterTicks == 131072 + shift);
+        CHECK(event->reason.find(shift < 0 ? "rewind" : "jump") != std::string::npos);
+    }
+    radio.timestamp_shift_ticks = 0;
+    radio.split_packets = false;
+    radio.immediate_phase_ticks = 0;
+    radio.block_samples = 4096;
+}
+
+void TestStartFallback(USRPDevice& receiver, SweepConfig config)
+{
+    auto& radio = mock_uhd::radio;
+    SweepEngine engine;
+    config.capture.immediate = config.capture.reuse = config.capture.fallbackToTimed = true;
+    CHECK(engine.Start(receiver, config, false));
+    waitFor([&] { return !engine.IsRunning(); });
+    CHECK(engine.Result() && engine.Result()->config.capture.immediate);
+    radio.fault_immediate_only = true;
+    radio.sweep_fault = mock_uhd::SweepFault::Gap;
+    CHECK(engine.Start(receiver, config, true));
+    waitFor([&] { return engine.Result() || !engine.IsRunning(); });
+    const auto snapshot = engine.Diagnostics();
+    CHECK(engine.IsRunning() && engine.Progress().fallbackActive && engine.Progress().retries == 2);
+    CHECK(snapshot.failedPasses == 2 && snapshot.lastFailure->config.capture.immediate);
+    CHECK(snapshot.lastFailure->totals().accepted == 4096 && snapshot.lastFailure->totals().timed == 0);
+    CHECK(snapshot.lastSuccess->fallbackActive && !snapshot.lastSuccess->config.capture.immediate);
+    CHECK(snapshot.lastSuccess->totals().timed == 2 && snapshot.lastSuccess->totals().accepted == 200001);
+    CHECK(snapshot.successfulWallMs.size() == snapshot.successfulPasses - 1);
+    CHECK(!engine.Result()->config.capture.immediate);
+    engine.StopAndJoin();
+    CHECK(engine.Start(receiver, config, false));
+    waitFor([&] { return !engine.IsRunning(); });
+    CHECK(engine.Progress().failed && !engine.Progress().fallbackActive && !engine.Result());
+    radio.fault_immediate_only = false;
+    radio.sweep_fault = mock_uhd::SweepFault::None;
+}
+
+void TestPowerPolicy()
+{
+    using Masks = SweepPowerPolicy::Masks;
+    for (const auto supported : {0u, 1u, 4u, 5u})
+    {
+        SweepPowerPolicy policy; // GetProcessInformation failed, original unknown.
+        const auto set = [=](Masks masks) { return (masks.control & ~supported) ? 87u : 0u; };
+        policy.Apply(true, true, set);
+        CHECK(policy.applied.has_value() == (supported != 0));
+        if (supported) CHECK(policy.applied == Masks{supported, 0});
+        policy.Restore(set);
+        CHECK(!policy.original && policy.restore.masks == Masks{});
+        CHECK(policy.restore.error.has_value() == (supported != 0));
+    }
+    SweepPowerPolicy saved;
+    saved.original = Masks{1, 1};
+    const auto accept = [](Masks) { return 0u; };
+    saved.Apply(false, true, accept);
+    CHECK(saved.applied == Masks{5, 1});
+    saved.Restore(accept);
+    CHECK(saved.restore.error == 0 && saved.restore.masks == *saved.original);
+    SweepPowerPolicy separate;
+    separate.Apply(true, true, [](Masks masks) { return masks.control == 5 ? 87u : 0u; });
+    CHECK(separate.timer.error == 87 && separate.timerOnly.error == 0 && separate.applied == Masks{4, 0});
+}
+
 void TestActualRate(USRPDevice& receiver, SweepEngine& sweep, const SweepConfig& config)
 {
     constexpr int actualRate = 96'000'000;
@@ -301,6 +424,13 @@ int main(int argc, char** argv)
         // The odd sample budget must be shared between two segments without
         // rounding each segment independently and changing the total dwell.
         config.captureSeconds = 200001.0 / config.sampleRateHz;
+        if (argc == 2 && std::string_view(argv[1]) == "continuity")
+        {
+            TestTimestampGrid(receiver, config);
+            TestStartFallback(receiver, config);
+            TestPowerPolicy();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "recovery")
         {
             TestBackgroundRecovery(receiver, config);
