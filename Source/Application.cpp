@@ -10,6 +10,9 @@
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <sstream>
+#include <iomanip>
+#include <type_traits>
 #include <stdexcept>
 
 namespace {
@@ -85,6 +88,14 @@ Application::Application(int width, int height)
         glfwTerminate();
         throw std::runtime_error("Could not create the SpectrumLab OpenGL window");
     }
+    glfwSetWindowUserPointer(window_, &sweep_);
+    const auto windowChanged = [](GLFWwindow* window, int) {
+        auto* sweep = static_cast<SweepEngine*>(glfwGetWindowUserPointer(window));
+        sweep->UpdateWindow(glfwGetWindowAttrib(window, GLFW_FOCUSED), glfwGetWindowAttrib(window, GLFW_ICONIFIED));
+    };
+    windowChanged(window_, 0);
+    glfwSetWindowFocusCallback(window_, windowChanged);
+    glfwSetWindowIconifyCallback(window_, windowChanged);
     glfwMakeContextCurrent(window_);
     glfwSwapInterval(1);
 
@@ -391,6 +402,26 @@ void Application::ShowSweepControls(const USRPDevice::ReceiverInfo* receiver)
         ImGui::EndCombo();
     }
     ImGui::EndDisabled();
+    if (ImGui::TreeNode("Advanced capture settings"))
+    {
+        ImGui::Checkbox("Immediate Start (off: Timed Start)", &config.capture.immediate);
+        ImGui::Checkbox("Reuse RX streamer", &config.capture.reuse);
+        ImGui::Checkbox("High-resolution Windows timer", &config.capture.highResolution);
+        ImGui::Checkbox("Background RX protection", &config.capture.backgroundProtection);
+        ImGui::Checkbox("Set RX thread priority", &config.capture.setRxPriority);
+        ImGui::BeginDisabled(!config.capture.setRxPriority);
+        ImGui::Combo("RX priority", &config.capture.rxPriority, "Normal\0Above normal\0High\0");
+        ImGui::EndDisabled();
+        constexpr int sizes[] = {0, 16, 32, 64};
+        int selected = static_cast<int>(std::ranges::find(sizes, config.capture.recvBufferMiB) - sizes);
+        if (ImGui::Combo("UHD RX buffer", &selected, "UHD default\0" "16 MiB\0" "32 MiB\0" "64 MiB\0"))
+            config.capture.recvBufferMiB = sizes[selected];
+        ImGui::Checkbox("Auto-recover Continuous Sweep", &config.capture.autoRecover);
+        ImGui::SliderInt("Timed Start Lead (ms)", &config.capture.leadMs, 2, 50, "%d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderInt("Drain Timeout (ms)", &config.capture.drainMs, 1, 20, "%d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderInt("Required Quiet Reads", &config.capture.quietReads, 1, 8, "%d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::TreePop();
+    }
     ImGui::EndDisabled();
     ImGui::PopItemWidth();
 
@@ -435,6 +466,9 @@ void Application::ShowSweepControls(const USRPDevice::ReceiverInfo* receiver)
         ImGui::ProgressBar(fraction, ImVec2(-1, 0), segments);
     }
     if (!progress.status.empty()) ImGui::TextWrapped("%s", progress.status.c_str());
+    if (progress.retries)
+        ImGui::TextColored(ImVec4(1, 0.75f, 0.25f, 1), "RX retries this session: %u", progress.retries);
+    if (!progress.warning.empty()) ImGui::TextWrapped("Last RX warning: %s", progress.warning.c_str());
     if (running && progress.actualCenterHz > 0)
     {
         ImGui::Text("Actual tuned center %.6f MHz", progress.actualCenterHz / hz_per_mhz);
@@ -484,10 +518,170 @@ void Application::ShowSpectrum()
     ImGui::End();
 }
 
+namespace
+{
+template<class Fields>
+void diagnosticsTable(const char* label, const Fields& fields, const SweepTimingDiagnostics& report,
+                      const SweepSegmentDiagnostics& sum, std::ostream* copy)
+{
+    const float height = copy ? 0 : ImGui::GetFrameHeightWithSpacing() *
+        static_cast<float>((std::min)(report.segments.size() + 3, std::size_t{9}));
+    const bool visible = !copy && ImGui::BeginTable(label, 1 + std::size(fields),
+        ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX |
+        ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY, ImVec2(0, height));
+    if (!copy && !visible) return;
+    if (copy) *copy << label << "\nSegment";
+    else
+    {
+        ImGui::TableSetupScrollFreeze(1, 1);
+        ImGui::TableSetupColumn("Segment");
+    }
+    for (const auto& field : fields)
+    {
+        if (copy) *copy << '\t' << field.name;
+        else ImGui::TableSetupColumn(field.name);
+    }
+    if (copy) *copy << '\n';
+    else ImGui::TableHeadersRow();
+
+    for (size_t i = 0; i <= report.segments.size(); ++i)
+    {
+        const bool total = i == report.segments.size();
+        const auto& segment = total ? sum : report.segments[i];
+        const auto row = total ? "Sum" : std::to_string(i + 1);
+        if (copy) *copy << row;
+        else
+        {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(row.c_str());
+        }
+        for (const auto& field : fields)
+        {
+            const auto value = segment.*field.member;
+            if (copy) *copy << '\t' << value;
+            else if (ImGui::TableNextColumn())
+            {
+                if constexpr (std::is_floating_point_v<decltype(value)>) ImGui::Text("%.3f", value);
+                else ImGui::Text("%llu", static_cast<unsigned long long>(value));
+            }
+        }
+        if (copy) *copy << '\n';
+    }
+    if (!copy) ImGui::EndTable();
+}
+
+void showSweepDiagnostics(const SweepEngine& sweep)
+{
+    if (!ImGui::CollapsingHeader("Sweep diagnostics")) return;
+    const auto history = sweep.Diagnostics();
+    if (!history.latest)
+    {
+        ImGui::TextDisabled("Waiting for the first pass");
+        return;
+    }
+    static int view = 0;
+    constexpr const char* views[] = {"Latest pass", "First pass", "Last successful pass", "Last failed pass"};
+    ImGui::Combo("Report", &view, views, 4);
+    const SweepTimingDiagnostics* reports[] = {history.latest.get(), history.first.get(), history.lastSuccess.get(), history.lastFailure.get()};
+    const auto* selected = reports[view];
+    if (!selected) { ImGui::TextDisabled("No matching pass yet"); return; }
+    const auto& report = *selected;
+    const auto& config = report.config;
+    const auto sum = report.totals();
+    const auto stats = sweepWallStats(history.successfulWallMs);
+    std::ostringstream details;
+    details << std::fixed << std::setprecision(3)
+            << views[view] << " | " << report.status
+            << "\nSweep center " << config.centerHz / 1e6 << " MHz | Span " << config.spanHz / 1e6
+            << " MHz | RBW " << config.rbwHz / 1e6 << " MHz | Requested rate " << config.sampleRateHz / 1e6
+            << " MS/s | " << config.points << " points | Gain " << config.gainDb << " dB | "
+            << detectorName(config.detector) << " | Overlap " << config.overlap * 100 << "%"
+            << "\nRequested IQ time " << config.captureSeconds * 1000 << " ms | FFT count " << report.fftCount
+            << " | START lead " << config.capture.leadMs << " ms | Drain timeout " << config.capture.drainMs
+            << " ms | Quiet reads " << config.capture.quietReads
+            << " | " << (config.capture.immediate ? "Immediate" : "Timed")
+            << " | Reuse " << config.capture.reuse << " | Timer " << report.timerStatus
+            << " | Mean RF sleep_for(1 ms): " << report.sleepProbeMs << " ms"
+            << "\nWall " << report.total << " ms | Setup " << report.setup << " ms | Finalize " << report.finalize
+            << " ms | Unexplained residual " << report.residual() << " ms";
+    constexpr const char* priorities[] = {"Normal", "Above normal", "High"};
+    details << "\nBackground protection " << config.capture.backgroundProtection
+            << " | RX priority " << (config.capture.setRxPriority ? priorities[config.capture.rxPriority] : "Inherited")
+            << " | Auto recovery " << config.capture.autoRecover << "\n" << report.systemStatus;
+    if (report.session == history.session && !history.restoreStatus.empty())
+        details << "\n" << history.restoreStatus;
+    details << "\nUHD recv_buff_size request: ";
+    if (config.capture.recvBufferMiB) details << config.capture.recvBufferMiB << " MiB";
+    else details << "default";
+    details << " | Actual size unavailable via rx_streamer";
+    const auto windowLine = [&](const char* label, const SweepWindowState& state) {
+        details << "\n" << label << " | Focused " << state.focused << " | Minimized " << state.minimized
+                << " | Last change (Unix ms) " << state.changedUnixMs << " | Event " << state.transitions;
+    };
+    windowLine("Window at start", report.windowStart);
+    windowLine("Window at end", report.windowEnd);
+    const auto blockLine = [&](const char* label, const SweepBlockMetadata& block) {
+        details << "\n" << label << " | has_time_spec=" << block.hasTime << " time_spec=";
+        if (block.hasTime) details << std::setprecision(9) << block.timeSeconds << std::setprecision(3);
+        else details << "N/A";
+        details << " start_of_burst=" << block.sob << " end_of_burst=" << block.eob
+                << " fragment_offset=" << block.fragmentOffset << " more_fragments=" << block.moreFragments
+                << " first_sample=" << (block.firstSample ? std::to_string(*block.firstSample) : "N/A")
+                << " previous_last_tick=" << (block.previousLastTick ? std::to_string(*block.previousLastTick) : "N/A")
+                << " metadata.error_code=" << block.errorCode;
+    };
+    double acceptedMs = 0;
+    for (std::size_t i = 0; i < report.segments.size(); ++i)
+    {
+        const auto& seg = report.segments[i];
+        details << "\nSegment " << i + 1;
+        if (seg.rateHz > 0)
+        {
+            const double dwell = seg.accepted * 1000.0 / seg.rateHz;
+            acceptedMs += dwell;
+            details << " | Tuned " << seg.centerHz / 1e6 << " MHz | LO " << seg.loHz / 1e6
+                    << " MHz | Fs " << seg.rateHz / 1e6 << " MS/s | Accepted IQ " << dwell << " ms";
+        }
+        else details << " | No tune readback";
+        details << " | Max recv gap " << seg.maxRecvGapMs << " ms | Max recv duration " << seg.maxRecvMs << " ms";
+        if (seg.firstRead && (!seg.firstAdmitted || seg.stale)) blockLine("First read", *seg.firstRead);
+        if (seg.firstAdmitted) blockLine("First accepted", *seg.firstAdmitted);
+    }
+    details << "\nCapture elapsed " << sum.capture << " ms | Accepted IQ " << acceptedMs
+            << " ms | Capture overhead " << sum.capture - acceptedMs << " ms";
+    details << "\nSuccessful passes since launch: " << history.successfulPasses
+            << " | Failed " << history.failedPasses << " | Auto retries " << history.retries
+            << " | Recovered passes " << history.recoveredPasses
+            << " (latest configuration rolling statistics, n=" << history.successfulWallMs.size() << ")";
+    if (report.config == history.latest->config && !history.successfulWallMs.empty())
+        details << " | Wall ms: min " << stats.minimum << ", mean " << stats.mean << ", median " << stats.median
+                << ", P95 " << stats.p95 << ", max " << stats.maximum;
+    details << "\nFirst pass since launch: " << history.first->total << " ms | " << history.first->status;
+    ImGui::BeginChild("Report details", ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 10));
+    ImGui::TextWrapped("%s", details.str().c_str());
+    ImGui::EndChild();
+    ImGui::TextWrapped("Times in ms. Drain recv, all recv, capture elapsed and IQ arrival intervals overlap other timings. "
+                       "Arrival intervals require a corresponding received or accepted IQ block.");
+    if (ImGui::Button("Copy diagnostics report"))
+    {
+        details << '\n';
+        diagnosticsTable("Timing (ms; final six columns nested)", sweepTimes, report, sum, &details);
+        diagnosticsTable("IQ counters", sweepCounts, report, sum, &details);
+        ImGui::SetClipboardText(details.str().c_str());
+    }
+    ImGui::TextUnformatted("Timing (ms)");
+    diagnosticsTable("Timing (ms)", sweepTimes, report, sum, nullptr);
+    ImGui::TextUnformatted("IQ counters");
+    diagnosticsTable("IQ counters", sweepCounts, report, sum, nullptr);
+}
+}
+
 void Application::ShowSweepSpectrum()
 {
     if (ImGui::Begin("Spectrum"))
     {
+        showSweepDiagnostics(sweep_);
         const auto result = sweep_.Result();
         if (!result)
         {

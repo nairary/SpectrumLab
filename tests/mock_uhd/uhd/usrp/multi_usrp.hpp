@@ -35,8 +35,10 @@ struct stream_cmd_t
 
 struct rx_metadata_t
 {
-    enum code { ERROR_CODE_NONE, ERROR_CODE_TIMEOUT, ERROR_CODE_OVERFLOW, ERROR_CODE_BROKEN_CHAIN };
+    enum code { ERROR_CODE_NONE, ERROR_CODE_TIMEOUT, ERROR_CODE_OVERFLOW, ERROR_CODE_BROKEN_CHAIN, ERROR_CODE_LATE_COMMAND };
     code error_code = ERROR_CODE_NONE;
+    bool start_of_burst = false, more_fragments = false;
+    size_t fragment_offset = 0;
     bool out_of_sequence = false, end_of_burst = false, has_time_spec = false;
     time_spec_t time_spec;
     std::string strerror() const;
@@ -52,7 +54,7 @@ struct device_addr_t : std::map<std::string, std::string>
         return it == end() ? fallback : it->second;
     }
 };
-struct stream_args_t { stream_args_t(const char*, const char*) {} std::vector<size_t> channels; };
+struct stream_args_t { stream_args_t(const char*, const char*) {} std::vector<size_t> channels; device_addr_t args; };
 
 class rx_streamer
 {

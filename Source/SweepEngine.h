@@ -1,7 +1,7 @@
 #pragma once
 
 #include "SpectrumStitcher.h"
-#include "SweepConfig.h"
+#include "SweepDiagnostics.h"
 
 #include <memory>
 #include <mutex>
@@ -20,6 +20,8 @@ struct SweepProgress
     double actualCenterHz = 0;
     double loHz = 0;
     double actualRateHz = 0;
+    unsigned retries = 0;
+    std::string warning = {};
 };
 
 struct SweepResult
@@ -40,6 +42,15 @@ struct SweepResult
     std::string status;
 };
 
+struct SweepDiagnosticsSnapshot
+{
+    std::shared_ptr<const SweepTimingDiagnostics> latest, first, lastSuccess, lastFailure;
+    std::deque<double> successfulWallMs;
+    std::uint64_t successfulPasses = 0, failedPasses = 0, retries = 0, recoveredPasses = 0;
+    std::uint64_t session = 0;
+    std::string restoreStatus;
+};
+
 // Session control and polling are called on the controller thread. The receiver
 // must outlive the session; StopAndJoin detaches it before disconnect/replacement.
 class SweepEngine
@@ -49,18 +60,25 @@ public:
 
     bool Start(USRPDevice& receiver, const SweepConfig& config, bool continuous);
     void RequestStop();
+    void UpdateWindow(bool focused, bool minimized);
     void StopAndJoin();
     bool IsRunning() const;
     SweepProgress Progress() const;
+    SweepDiagnosticsSnapshot Diagnostics() const;
     std::shared_ptr<const SweepResult> Result() const;
 
 private:
     void Run(USRPDevice& receiver, SweepConfig config, bool continuous, std::stop_token stop);
+    void RecordPass(SweepTimingDiagnostics report, bool successful,
+                    std::shared_ptr<const SweepResult> result, const SweepProgress& progress);
+    SweepWindowState WindowState() const;
     void SetProgress(const SweepProgress& progress);
     void Fail(const std::string& issue);
 
     USRPDevice* receiver_ = nullptr;
     mutable std::mutex mutex_;
     SweepProgress progress_;
+    SweepWindowState window_;
+    SweepDiagnosticsSnapshot diagnostics_;
     std::shared_ptr<const SweepResult> result_;
 };

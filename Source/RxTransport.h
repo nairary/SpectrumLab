@@ -19,6 +19,12 @@ public:
         mode_ = Mode::Streaming;
     }
 
+    void completeFiniteBurst()
+    {
+        if (mode_ != Mode::Streaming) throw std::logic_error("No outstanding finite command");
+        mode_ = Mode::Idle;
+    }
+
     template<class Stop, class Drain>
     void quiesce(Stop stop, Drain drain)
     {

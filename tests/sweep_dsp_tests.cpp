@@ -180,11 +180,13 @@ double elapsedMs(Clock::time_point start)
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-void benchmark()
+void benchmark(SweepDetector detector)
 {
     constexpr double rfBandwidth = 160.0e6;
     constexpr double amplitude = 0.2;
-    const SweepConfig config;
+    SweepConfig config;
+    config.detector = detector;
+    if (detector == SweepDetector::RMS) config.centerHz = 2437e6;
     const std::array range{SweepFrequencyRange{10.0e6, 6.0e9}};
     const auto planStart = Clock::now();
     const auto plan = SweepPlanner::Plan(config, fs, rfBandwidth, range);
@@ -225,7 +227,8 @@ void benchmark()
                        20.0 * std::log10(amplitude)) < 0.005);
     }
     std::cout << std::fixed << std::setprecision(3)
-              << "Synthetic positive-peak sweep (100 MHz span, 1 MHz RBW, 1001 points, "
+              << "Synthetic " << (detector == SweepDetector::RMS ? "RMS" : "positive-peak")
+              << " sweep (100 MHz span, 1 MHz RBW, 1001 points, "
                  "100 MS/s, 50% overlap, 100 ms useful IQ)\n"
               << plan.segments.size() << " segments, " << iq.front().size() << " samples per segment; "
               << "Nw=" << fft.windowLength() << ", Nfft=" << fft.fftSize() << ", H=" << fft.hop()
@@ -247,9 +250,9 @@ int main(int argc, char** argv)
     try
     {
         const std::string_view selected = argc > 1 ? argv[1] : "";
-        if (selected == "--benchmark")
+        if (selected == "--benchmark" || selected == "--benchmark-rms")
         {
-            benchmark();
+            benchmark(selected == "--benchmark-rms" ? SweepDetector::RMS : SweepDetector::PositivePeak);
             return 0;
         }
 
